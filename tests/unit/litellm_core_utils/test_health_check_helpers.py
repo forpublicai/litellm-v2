@@ -1,14 +1,14 @@
 """Test health check helper functions"""
 
 import json
-import os
 import socket
 import struct
 import zlib
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 import respx
 
@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.health_check_helpers import (
     default_health_check_mode,
     native_health_check_mode,
 )
+from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
 from litellm.main import ahealth_check
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.llms.base import HiddenParams
@@ -137,6 +138,86 @@ async def test_ahealth_check_image_edit_still_fails_on_non_moderation_errors():
         )
 
     assert "error" in result
+
+
+def _gemini_no_image_answer() -> httpx.Response:
+    return httpx.Response(422, request=httpx.Request("POST", "https://generativelanguage.googleapis.com"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probe_error", "healthy"),
+    (
+        pytest.param(
+            ImageRefusalError(
+                message="Gemini refused to return an image, finishReason=IMAGE_SAFETY",
+                model="gemini-3.1-flash-image",
+                llm_provider="gemini",
+                response=_gemini_no_image_answer(),
+                provider_specific_fields={"finish_reason": "IMAGE_SAFETY"},
+            ),
+            True,
+            id="refused",
+        ),
+        pytest.param(
+            litellm.ContentPolicyViolationError(
+                message="content_policy_violation",
+                model="dall-e-3",
+                llm_provider="openai",
+            ),
+            False,
+            id="provider-content-policy-error",
+        ),
+        pytest.param(
+            UnservedImageError(
+                message="Gemini returned no image, finishReason=STOP",
+                model="gemini-3.1-flash-image",
+                llm_provider="gemini",
+                response=_gemini_no_image_answer(),
+            ),
+            True,
+            id="answered-without-an-image",
+        ),
+        pytest.param(
+            litellm.UnprocessableEntityError(
+                message="request body failed validation",
+                model="gemini-3.1-flash-image",
+                llm_provider="gemini",
+                response=_gemini_no_image_answer(),
+            ),
+            False,
+            id="rejected-request",
+        ),
+    ),
+)
+async def test_ahealth_check_image_generation_counts_a_model_answer_without_an_image_as_healthy(
+    probe_error: Exception, healthy: bool
+) -> None:
+    with patch(  # test-quality-ok: the public health-check path has no dependency injection seam
+        "litellm.aimage_generation", new_callable=AsyncMock, side_effect=probe_error
+    ):
+        result = await ahealth_check(
+            {"model": "gemini/gemini-3.1-flash-image", "api_key": "test-key"},
+            mode="image_generation",
+            prompt="test from litellm",
+        )
+
+    assert ("error" not in result) is healthy
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_image_edit_keeps_a_content_policy_block_healthy() -> None:
+    blocked: Final = litellm.ContentPolicyViolationError(
+        message="moderation_blocked",
+        model="gpt-image-1",
+        llm_provider="openai",
+    )
+    with patch(  # test-quality-ok: the public health-check path has no dependency injection seam
+        "litellm.aimage_edit", new_callable=AsyncMock, side_effect=blocked
+    ):
+        result = await ahealth_check({"model": "gpt-image-1", "api_key": "sk-test"}, mode="image_edit")
+
+    assert "error" not in result
 
 
 @pytest.mark.asyncio
@@ -449,6 +530,12 @@ class _FakeWebsocketConnect:
     async def __aenter__(self):
         return self
 
+    async def send(self, message):
+        return None
+
+    async def recv(self):
+        return '{"setupComplete": {}}'
+
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
@@ -590,7 +677,7 @@ def test_ocr_health_check_document_raises_without_the_extension():
         ("cloudflare/clef", "https://api.cloudflare.com/client/v4/accounts/acct-1/ai/run/@cf/cloudflare/clef"),
     ),
 )
-async def test_ahealth_check_probes_evaluation_models_through_the_decisions_api(
+async def test_ahealth_check_probes_decisions_models_through_the_decisions_api(
     model: str,
     upstream_url: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -618,7 +705,9 @@ async def test_ahealth_check_probes_evaluation_models_through_the_decisions_api(
 
 
 @pytest.mark.asyncio
-async def test_ahealth_check_evaluation_uses_configured_probe_state_and_questions(
+@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
+async def test_ahealth_check_decisions_uses_configured_probe_state_and_questions(
+    mode: str,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -639,7 +728,7 @@ async def test_ahealth_check_evaluation_uses_configured_probe_state_and_question
             "state": "custom probe",
             "questions": {"ok": {"type": "noul", "instructions": "Is it ok?"}},
         },
-        mode=None,
+        mode=mode,
     )
 
     assert "error" not in result, result
@@ -680,6 +769,83 @@ async def test_ahealth_check_probes_strands_through_decisions_without_mode(
     assert "authorization" not in upstream.calls[0].request.headers
 
 
+@pytest.mark.asyncio
+async def test_ahealth_check_probes_hosted_vllm_with_a_choice_question(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.delenv("HOSTED_VLLM_API_KEY", raising=False)
+    monkeypatch.delenv("HOSTED_VLLM_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("http://vllm.local:8000/v1/systemone").respond(
+        json={
+            "model": "Qwen/Qwen3-0.6B",
+            "answers": {
+                "reachable": {
+                    "type": "choice",
+                    "choice": "yes",
+                    "confidence": 1.0,
+                    "probabilities": {"yes": 1.0, "no": 0.0},
+                }
+            },
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+        }
+    )
+
+    result: Final = await ahealth_check(
+        {
+            "model": "hosted_vllm/Qwen/Qwen3-0.6B",
+            "api_base": "http://vllm.local:8000",
+        },
+        mode="evaluation",
+    )
+
+    assert "error" not in result, result
+    assert upstream.called
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    assert sent["questions"] == {
+        "reachable": {
+            "type": "choice",
+            "instructions": "Is the service reachable?",
+            "criteria": {"yes": None, "no": None},
+        }
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("evaluation", "decisions"))
+async def test_ahealth_check_keeps_the_noul_probe_for_other_decisions_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    mode: Literal["evaluation", "decisions"],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(
+        json={
+            "model": "jev-1.13",
+            "answers": {"reachable": {"type": "noul", "noul": 1.0}},
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+        }
+    )
+
+    result: Final = await ahealth_check(
+        {
+            "model": "typesafe/jev-1.13",
+            "api_key": "sk-test",
+        },
+        mode=mode,
+    )
+
+    assert "error" not in result, result
+    assert upstream.called
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    assert sent["questions"] == {
+        "reachable": {"type": "noul", "instructions": "Is the service reachable?"}
+    }
+
+
 @pytest.mark.parametrize(
     ("model", "custom_llm_provider", "expected"),
     (
@@ -695,6 +861,36 @@ def test_native_health_check_mode_is_messages_only_for_mantle_claude(
     model: str, custom_llm_provider: str | None, expected: str | None
 ) -> None:
     assert native_health_check_mode(model=model, custom_llm_provider=custom_llm_provider) == expected
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "model", "expected"),
+    (
+        ("elevenlabs/scribe_v2_realtime", "scribe_v2_realtime", "realtime"),
+        ("elevenlabs/scribe_v2_realtime", "elevenlabs/scribe_v2_realtime", "realtime"),
+        ("elevenlabs/scribe_v9_realtime", "scribe_v9_realtime", "realtime"),
+        ("elevenlabs/scribe_v2", "scribe_v2", "audio_transcription"),
+        ("elevenlabs/eleven_v3", "eleven_v3", "audio_speech"),
+    ),
+)
+def test_elevenlabs_health_checks_use_the_websocket_for_models_the_cost_map_lists_as_realtime(
+    requested_model: str, model: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            "elevenlabs/scribe_v2_realtime": {"mode": "audio_transcription", "supported_endpoints": ["/v1/realtime"]},
+            "elevenlabs/scribe_v9_realtime": {"mode": "audio_transcription", "supported_endpoints": ["/v1/realtime"]},
+            "elevenlabs/scribe_v2": {"mode": "audio_transcription", "supported_endpoints": ["/v1/audio/transcriptions"]},
+            "elevenlabs/eleven_v3": {"mode": "audio_speech"},
+        },
+    )
+
+    assert (
+        default_health_check_mode(requested_model=requested_model, model=model, custom_llm_provider="elevenlabs")
+        == expected
+    )
 
 
 def test_default_health_check_mode_prefers_the_native_surface_over_the_cost_map(
@@ -1235,3 +1431,193 @@ async def test_health_check_with_custom_llm_provider(
     assert "error" not in response, response
     assert upstream.called
     assert json.loads(upstream.calls[0].request.content)["model"] == "deepseek-r1-distill-qwen-1.5B-q4"
+
+
+@pytest.mark.asyncio
+async def test_azure_chat_health_check_surfaces_provider_rate_limit_headers(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post(
+        url__regex=r"https://resource\.example/openai/deployments/gpt-4\.1-mini/chat/completions.*"
+    ).respond(
+        json={
+            "id": "chatcmpl-health",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+        headers={"x-ratelimit-remaining-tokens": "42"},
+    )
+
+    response: Final = await ahealth_check(
+        {
+            "model": "azure/gpt-4.1-mini",
+            "api_key": "fake-key",
+            "api_base": "https://resource.example",
+            "api_version": "2024-06-01",
+        },
+        mode="chat",
+    )
+
+    assert response["x-ratelimit-remaining-tokens"] == "42"
+    assert upstream.called
+
+
+@pytest.mark.asyncio
+async def test_azure_embedding_health_check_surfaces_provider_rate_limit_headers(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post(
+        url__regex=r"https://resource\.example/openai/deployments/text-embedding-ada-002/embeddings.*"
+    ).respond(
+        json={
+            "object": "list",
+            "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
+            "model": "text-embedding-ada-002",
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+        headers={"x-ratelimit-remaining-tokens": "84"},
+    )
+
+    response: Final = await ahealth_check(
+        {
+            "model": "azure/text-embedding-ada-002",
+            "api_key": "fake-key",
+            "api_base": "https://resource.example",
+            "api_version": "2024-06-01",
+        },
+        input=["health check"],
+        mode="embedding",
+    )
+
+    assert response["x-ratelimit-remaining-tokens"] == "84"
+    assert upstream.called
+
+
+@pytest.mark.asyncio
+async def test_image_generation_health_check_returns_a_successful_response(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/images/generations").respond(
+        json={"created": 1, "data": [{"b64_json": "AA=="}]}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "gpt-image-1", "api_key": "fake-key"},
+        mode="image_generation",
+        prompt="health check",
+    )
+
+    assert "error" not in response
+    assert upstream.called
+
+
+@pytest.mark.asyncio
+async def test_groq_wildcard_health_check_uses_a_concrete_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "models_by_provider",
+        {"groq": ["groq/openai/gpt-oss-20b"]},
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.groq.com/openai/v1/chat/completions").respond(
+        json={
+            "id": "chatcmpl-health",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "groq/openai/gpt-oss-20b",
+            "service_tier": "on_demand",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "2"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    )
+
+    response: Final = await ahealth_check(
+        {
+            "model": "groq/*",
+            "api_key": "fake-key",
+            "messages": [{"role": "user", "content": "What is 1 + 1?"}],
+        }
+    )
+
+    assert upstream.called
+    assert json.loads(upstream.calls.last.request.content)["model"] == "openai/gpt-oss-20b"
+    assert response == {}
+
+
+@pytest.mark.asyncio
+async def test_cohere_rerank_health_check_returns_a_successful_response(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.cohere.com/v2/rerank").respond(
+        json={
+            "id": "rerank-health",
+            "results": [{"index": 0, "relevance_score": 0.7}],
+            "meta": {"billed_units": {"search_units": 1}},
+        }
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "cohere/rerank-english-v3.0", "api_key": "fake-key"},
+        mode="rerank",
+        prompt="health check",
+    )
+
+    assert "error" not in response
+    assert upstream.called
+    assert json.loads(upstream.calls.last.request.content)["query"] == "health check"
+
+
+@pytest.mark.asyncio
+async def test_audio_speech_health_check_returns_audio(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/audio/speech").respond(
+        content=b"audio",
+        headers={"content-type": "audio/mpeg"},
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "openai/tts-1", "api_key": "fake-key"},
+        mode="audio_speech",
+        prompt="health check",
+    )
+
+    assert "error" not in response
+    assert upstream.called
+    assert json.loads(upstream.calls.last.request.content)["input"] == "health check"
+
+
+@pytest.mark.asyncio
+async def test_audio_transcription_health_check_returns_transcribed_text(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/audio/transcriptions").respond(
+        json={"text": "health check audio"}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "openai/whisper-1", "api_key": "fake-key"},
+        mode="audio_transcription",
+    )
+
+    assert "error" not in response
+    assert upstream.called
+    assert b'name="file"' in upstream.calls.last.request.content

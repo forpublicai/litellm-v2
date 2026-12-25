@@ -9,16 +9,17 @@
 #   - nothing staged  -> scope is the working tree's diff against the merge base
 #     with origin's current default branch, untracked files included
 # The per-area checks:
-#   - litellm/ Python  -> `make lint` (test-linting.yml's lint job)
+#   - litellm/ Python  -> `make lint` (test-linting.yml's python job)
 #   - tests/e2e and tests/e2e_harness Python
 #                      -> `make lint-e2e-basedpyright` (test-linting.yml's e2e type-check step)
-#                         + raw HTTP client ban (test-code-quality.yml's check_e2e_no_raw_requests)
+#                         + raw HTTP client ban (test-linting.yml's check_e2e_no_raw_requests)
 #   - tests/ Python, ruff-tests.toml, scripts/check_test_quality.py,
 #     scripts/test_quality_gate.py
 #                      -> ruff over ruff-tests.toml + `make lint-test-quality` (test-linting.yml's
 #                         test-tree ruff and test-quality gate steps)
-#   - dashboard        -> prettier + eslint + lint budgets (test-litellm-ui-build.yml's frontend-lint)
-#   - proxy/types      -> regenerate the lazy OpenAPI snapshot and dashboard API types, fail on drift (check-ui-api-types.yml)
+#   - dashboard        -> prettier + eslint + lint budgets (test-linting.yml's ui job)
+#   - spec_pattern     -> regenerate the lazy OpenAPI snapshot and dashboard API types, fail on drift
+#                         (test-linting.yml's ui-api-types job)
 #
 # Each block is skipped when no matching files are in scope, so unrelated commits
 # stay fast. This is intentionally not auto-installed as a git hook (see
@@ -98,7 +99,7 @@ existing_files() {
 litellm_py_pattern='^litellm/.*\.py$'
 e2e_py_pattern='^tests/e2e(_harness)?/.*\.py$'
 test_tree_pattern='^(tests/.*\.py|ruff-tests\.toml|scripts/(check_test_quality|test_quality_gate)\.py)$'
-spec_pattern='^(litellm/(proxy|types)/.*|ui/litellm-dashboard/(scripts/gen-api-types\.mjs|package\.json|package-lock\.json|src/lib/http/schema\.d\.ts))$'
+spec_pattern='^(litellm/.*|enterprise/.*|pyproject\.toml|uv\.lock|ui/litellm-dashboard/(scripts/gen-api-types\.mjs|package\.json|package-lock\.json|src/lib/http/schema\.d\.ts))$'
 ui_prettier_pattern='^ui/litellm-dashboard/.*\.(js|jsx|ts|tsx|mjs|cjs|json|css|scss|md|mdx|yml|yaml|html)$'
 ui_eslint_pattern='^ui/litellm-dashboard/.*\.(js|jsx|ts|tsx|mjs|cjs)$'
 
@@ -110,11 +111,8 @@ e2e_py_files=$(scope_match "$e2e_py_pattern")
 test_tree_files=$(scope_match "$test_tree_pattern")
 # ruff format (and CI's format step) skip enterprise; the rest of make lint covers it.
 fmt_files=$(printf '%s\n' "$litellm_py_files" | grep -v '^litellm/enterprise/' | existing_files)
-# check-ui-api-types.yml triggers on any file under litellm/proxy or litellm/types
-# (Prisma schema and configs included, not just Python) plus the generator and its
-# lockfiles, so match that whole trigger set rather than a Python subset.
 spec_files=$(scope_match "$spec_pattern")
-# CI's frontend-lint runs prettier over a wider extension set than eslint; keep that
+# CI's ui job runs prettier over a wider extension set than eslint; keep that
 # split so this flags exactly what the job would.
 ui_prettier_changed=$(scope_match "$ui_prettier_pattern")
 ui_eslint_changed=$(scope_match "$ui_eslint_pattern")
@@ -176,7 +174,7 @@ EOF
         if [ ${#eslint_rel[@]} -gt 0 ]; then
             npx eslint --no-warn-ignored --pass-on-unpruned-suppressions "${eslint_rel[@]}" || rc=1
         fi
-        # Whole-folder lint budgets, exactly as the frontend-lint job runs them: the
+        # Whole-folder lint budgets, exactly as the ui job runs them: the
         # counts are not diff-scoped, so a local pass here means the budget step will
         # pass in CI too.
         report=$(mktemp)
@@ -259,15 +257,15 @@ genapi_checks() {
     local status=0
     echo "check: checking the lazy OpenAPI snapshot and dashboard API types are in sync (npm run gen:api)"
     # gen-api-types.mjs imports litellm.proxy.proxy_server, which needs the proxy deps
-    # and an up-to-date Prisma client; check-ui-api-types.yml installs those and runs
+    # and an up-to-date Prisma client; test-linting.yml installs those and runs
     # prisma generate before gen:api, so mirror that here or a stale client can mask
     # drift that CI will still flag.
     if [ ! -d ui/litellm-dashboard/node_modules ]; then
         echo "✗ ui/litellm-dashboard/node_modules is missing; the gen:api sync check cannot run." >&2
         bootstrap_hint
         status=1
-    elif ! uv run --no-sync python -c "import orjson, prisma" 2>/dev/null; then
-        echo "✗ The Python env lacks the proxy deps (orjson/prisma) that gen:api needs." >&2
+    elif ! uv run --no-sync python -c "import meteorjson, prisma" 2>/dev/null; then
+        echo "✗ The Python env lacks the proxy deps (meteorjson/prisma) that gen:api needs." >&2
         bootstrap_hint
         status=1
     elif ! uv run --no-sync python scripts/prisma_generate_if_needed.py; then
@@ -337,7 +335,7 @@ summary_item "tests/e2e checks (basedpyright + raw HTTP client ban)" "$e2e_py_fi
 summary_item "test-tree lint (ruff-tests.toml + test-quality gate)" "$test_tree_files" \
     "no tests/ Python files or test-tree lint inputs in scope"
 summary_item "dashboard lint (prettier + eslint + lint budgets)" "$ui_prettier_changed$ui_eslint_changed" "no dashboard files in scope"
-summary_item "dashboard API-type sync (npm run gen:api)" "$spec_files" "no litellm/proxy, litellm/types, or generator files in scope"
+summary_item "dashboard API-type sync (npm run gen:api)" "$spec_files" "no litellm/, enterprise/, dependency, or generator files in scope"
 
 if [ -z "$litellm_py_files$e2e_py_files$test_tree_files$ui_prettier_changed$ui_eslint_changed$spec_files" ]; then
     echo "check: NOTE - no gating lint check matches the files in scope, so nothing ran:" >&2

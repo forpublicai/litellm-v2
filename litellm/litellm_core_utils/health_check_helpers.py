@@ -3,7 +3,7 @@ Helper functions for health check calls.
 """
 
 import base64
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
 from litellm.llms.base_llm.ocr.transformation import DocumentType
@@ -27,7 +27,17 @@ IMAGE_EDIT_HEALTH_CHECK_PROMPT: Final = (
 ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
 
 
-def native_health_check_mode(model: str, custom_llm_provider: str | None) -> Literal["anthropic_messages"] | None:
+def native_health_check_mode(
+    model: str, custom_llm_provider: str | None
+) -> Literal["anthropic_messages", "realtime"] | None:
+    if custom_llm_provider == "elevenlabs":
+        from litellm.llms.elevenlabs.common_utils import elevenlabs_health_check_mode
+
+        return elevenlabs_health_check_mode(model)
+    if custom_llm_provider == "vertex_ai":
+        from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+
+        return VertexAIRealtimeConfig.health_check_mode(model)
     if custom_llm_provider != "bedrock_mantle":
         return None
     from litellm.llms.bedrock_mantle.common_utils import mantle_health_check_mode
@@ -54,6 +64,21 @@ def default_health_check_mode(requested_model: str, model: str, custom_llm_provi
 def get_image_file_for_health_check() -> bytes:
     """Return the image used for health checks."""
     return base64.b64decode(TEST_IMAGE_BASE64)
+
+
+def _decisions_health_check_questions(model: str, custom_llm_provider: str) -> Mapping[str, Mapping[str, object]]:
+    import litellm
+    from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+    from litellm.utils import ProviderConfigManager
+
+    provider: Final = next((member for member in litellm.LlmProviders if member.value == custom_llm_provider), None)
+    config: Final = (
+        None
+        if provider is None
+        else ProviderConfigManager.get_provider_decisions_config(model=model, provider=provider)
+    )
+    questions: Final = BaseDecisionsConfig.health_check_questions if config is None else config.health_check_questions
+    return {name: dict(question) for name, question in questions.items()}
 
 
 def _ocr_health_check_document(model: str, custom_llm_provider: str) -> DocumentType:
@@ -107,8 +132,8 @@ class HealthCheckHelpers:
             2. `user_api_key_auth`: This helps identify health check calls in the DB.
                 We need this since the DB requires an API Key to track a log in the SpendLogs Table
         """
-        from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+        from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
         _metadata_variable_name: Final = "litellm_metadata"
         litellm_metadata: Final = HealthCheckHelpers._get_metadata_for_health_check_call()
@@ -166,11 +191,23 @@ class HealthCheckHelpers:
         return await litellm.alist_batches(**{**filtered_model_params, "custom_llm_provider": custom_llm_provider})
 
     @staticmethod
+    async def _image_generation_health_check(
+        image_request: Callable[[], Awaitable["ImageResponse"]],
+    ) -> "ImageResponse":
+        import litellm
+        from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
+
+        try:
+            return await image_request()
+        except (ImageRefusalError, UnservedImageError):
+            return litellm.ImageResponse()
+
+    @staticmethod
     async def _image_edit_health_check(edit_request: Callable[[], Awaitable["ImageResponse"]]) -> "ImageResponse":
         import litellm
 
         try:
-            return await edit_request()
+            return await HealthCheckHelpers._image_generation_health_check(edit_request)
         except litellm.BadRequestError as e:
             if isinstance(e, litellm.ContentPolicyViolationError) or "moderation_blocked" in str(e):
                 return litellm.ImageResponse()
@@ -199,7 +236,7 @@ class HealthCheckHelpers:
             "responses",
             "anthropic_messages",
             "ocr",
-            "evaluation",
+            "decisions",
         ],
         Callable,
     ]:
@@ -248,9 +285,11 @@ class HealthCheckHelpers:
                 **_filter_model_params(model_params=model_params),
                 file=get_audio_file_for_health_check(),
             ),
-            "image_generation": lambda: litellm.aimage_generation(
-                **_filter_model_params(model_params=model_params),
-                prompt=prompt,
+            "image_generation": lambda: HealthCheckHelpers._image_generation_health_check(
+                image_request=lambda: litellm.aimage_generation(
+                    **_filter_model_params(model_params=model_params),
+                    prompt=prompt,
+                ),
             ),
             "image_edit": lambda: HealthCheckHelpers._image_edit_health_check(
                 edit_request=lambda: litellm.aimage_edit(
@@ -296,11 +335,13 @@ class HealthCheckHelpers:
                 **_filter_model_params(model_params=model_params),
                 document=_ocr_health_check_document(model=model, custom_llm_provider=custom_llm_provider),
             ),
-            "evaluation": lambda: litellm.adecisions(
+            "decisions": lambda: litellm.asystemone(
                 **DECISIONS_CALL_PARAMS.validate_python(
                     {
                         "state": prompt or "health check",
-                        "questions": {"reachable": {"type": "noul", "instructions": "Is the service reachable?"}},
+                        "questions": _decisions_health_check_questions(
+                            model=model, custom_llm_provider=custom_llm_provider
+                        ),
                         **_filter_model_params(model_params=model_params),
                     }
                 )

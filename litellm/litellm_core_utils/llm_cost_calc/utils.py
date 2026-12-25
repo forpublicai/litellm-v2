@@ -1,12 +1,13 @@
 # What is this?
 ## Helper utilities for cost_per_token()
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from types import MappingProxyType
-from typing import Final, Literal, TypedDict, cast
+from typing import Final, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from typing_extensions import ReadOnly
@@ -220,9 +221,10 @@ def generic_cost_per_character(
     ## CALCULATE INPUT COST
     try:
         if custom_prompt_cost is None:
-            assert "input_cost_per_character" in model_info and model_info["input_cost_per_character"] is not None, (
-                f"model info for model={model} does not have 'input_cost_per_character'-pricing\nmodel_info={model_info}"
-            )
+            if not ("input_cost_per_character" in model_info and model_info["input_cost_per_character"] is not None):
+                raise ValueError(
+                    f"model info for model={model} does not have 'input_cost_per_character'-pricing\nmodel_info={model_info}"
+                )
             custom_prompt_cost = model_info["input_cost_per_character"]
 
         prompt_cost = prompt_characters * custom_prompt_cost
@@ -237,9 +239,10 @@ def generic_cost_per_character(
     ## CALCULATE OUTPUT COST
     try:
         if custom_completion_cost is None:
-            assert "output_cost_per_character" in model_info and model_info["output_cost_per_character"] is not None, (
-                f"model info for model={model} does not have 'output_cost_per_character'-pricing\nmodel_info={model_info}"
-            )
+            if not ("output_cost_per_character" in model_info and model_info["output_cost_per_character"] is not None):
+                raise ValueError(
+                    f"model info for model={model} does not have 'output_cost_per_character'-pricing\nmodel_info={model_info}"
+                )
             custom_completion_cost = model_info["output_cost_per_character"]
         completion_cost = completion_characters * custom_completion_cost
     except Exception as e:
@@ -285,7 +288,7 @@ def _parse_token_threshold(threshold: str) -> float:
 
 
 def _parse_above_token_threshold(key: str) -> float:
-    return _parse_token_threshold(key.split("_above_")[1].split("_tokens")[0])
+    return _parse_token_threshold(key.rsplit("_above_", 1)[1].split("_tokens")[0])
 
 
 def _prompt_exceeds_threshold(prompt_tokens: int, threshold: float, inclusive: bool) -> bool:
@@ -356,27 +359,62 @@ def get_batch_cost_rates(model_info: ModelInfo, usage: Usage, custom_llm_provide
     )
 
 
-def _select_priced_tier(model_info: ModelInfo, usage: Usage) -> dict | None:
+def _select_priced_tier(
+    model_info: ModelInfo, usage: Usage
+) -> dict[str, object] | None:  # mutable-ok: tier_rate consumes the original tier dictionary
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if not isinstance(tiered_pricing, list) or not tiered_pricing:
         return None
 
-    tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=usage.prompt_tokens)
+    tier: Final = cast(  # cast-ok: price table keys are strings and values stay unchecked
+        dict[str, object] | None, select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=usage.prompt_tokens)
+    )
     if tier is None or "input_cost_per_token" not in tier:
         return None
     return tier
 
 
-def _get_tiered_reasoning_rate(model_info: ModelInfo, usage: Usage) -> float | None:
+def _get_tiered_reasoning_rate(
+    model_info: ModelInfo, usage: Usage, service_tier: str | None, completion_base_cost: float
+) -> float | None:
     tier: Final = _select_priced_tier(model_info=model_info, usage=usage)
     if tier is None:
         return None
-    if "output_cost_per_reasoning_token" not in tier and "output_cost_per_token" not in tier:
+    reasoning_key: Final = get_service_tier_cost_key("output_cost_per_reasoning_token", service_tier)
+    output_key: Final = get_service_tier_cost_key("output_cost_per_token", service_tier)
+    exact_reasoning: Final = _registered_scheduled_tier_output_rate(tier, reasoning_key)
+    if exact_reasoning is not None:
+        return exact_reasoning
+    if _registered_scheduled_tier_output_rate(tier, output_key) is not None:
+        return completion_base_cost
+    if "output_cost_per_reasoning_token" not in tier and (
+        "output_cost_per_token" not in tier or _scheduled_image_output_rate(model_info, usage, tier) is not None
+    ):
         return None
     return tier_rate(tier, "output_cost_per_reasoning_token", "output_cost_per_token")
 
 
-def _get_tiered_base_costs(model_info: ModelInfo, usage: Usage) -> tuple[float, float, float, float, float] | None:
+def _registered_scheduled_tier_output_rate(tier: Mapping[str, object], cost_key: str) -> float | None:
+    rates: Final = tier.get("_registered_output_by_tier")
+    if not isinstance(rates, Mapping):
+        return None
+    prices: Final = cast(Mapping[object, object], rates)  # cast-ok: runtime check leaves key and value types open
+    return parse_scheduled_rate(prices.get(cost_key))
+
+
+def _scheduled_image_output_rate(model_info: ModelInfo, usage: Usage, tier: Mapping[str, object]) -> float | None:
+    if tier.get("_scheduled_image_output") is not True:
+        return None
+    if usage.completion_tokens_details is not None:
+        details: Final = parse_completion_tokens_details(usage)
+        if any(details[kind] > 0 for kind in ("text_tokens", "image_tokens", "audio_tokens", "video_tokens")):
+            return None
+    return get_cost_per_unit(model_info, "output_cost_per_image_token", None)
+
+
+def _get_tiered_base_costs(
+    model_info: ModelInfo, usage: Usage, service_tier: str | None
+) -> tuple[float, float, float, float, float] | None:
     """
     Resolve the base rates from a model's ``tiered_pricing`` table, if it has one.
 
@@ -392,17 +430,28 @@ def _get_tiered_base_costs(model_info: ModelInfo, usage: Usage) -> tuple[float, 
         return None
 
     cache_creation_cost: Final = tier_rate(tier, "cache_creation_input_token_cost", "input_cost_per_token")
-    completion_cost: Final = (
+    standard_output: Final = (
         tier_rate(tier, "output_cost_per_token")
         if "output_cost_per_token" in tier
         else get_cost_per_unit(model_info, "output_cost_per_token") or 0.0
     )
+    exact_output: Final = _registered_scheduled_tier_output_rate(
+        tier, get_service_tier_cost_key("output_cost_per_token", service_tier)
+    )
+    output: Final = standard_output if exact_output is None else exact_output
+    image_output: Final = (
+        _scheduled_image_output_rate(model_info, usage, tier)
+        if exact_output is None and standard_output == 0.0
+        else None
+    )
     return (
         tier_rate(tier, "input_cost_per_token"),
-        completion_cost,
+        output if image_output is None else image_output,
         cache_creation_cost,
-        tier_rate(tier, "cache_creation_input_token_cost_above_1hr", "cache_creation_input_token_cost")
-        or cache_creation_cost,
+        tier_rate(tier, "cache_creation_input_token_cost_above_1hr")
+        if "cache_creation_input_token_cost_above_1hr" in tier
+        and tier["cache_creation_input_token_cost_above_1hr"] is not None
+        else cache_creation_cost,
         tier_rate(tier, "cache_read_input_token_cost", "input_cost_per_token"),
     )
 
@@ -543,21 +592,45 @@ class TokenRates:
         return self.output_rate if self.reasoning_rate is None else self.reasoning_rate
 
 
-def _parse_off_peak_rate(value: object) -> float | None:
+def parse_off_peak_rate(value: object) -> float | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
+    if isinstance(value, (int, float, str)):
         try:
             return float(value)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     return None
 
 
+def _off_peak_reasoning_rate(off_peak: Mapping[str, object], service_tier: str | None) -> float | None:
+    standard: Final = parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+    registered: Final = off_peak.get("_registered_reasoning_by_tier")
+    if standard is None or service_tier is None or not isinstance(registered, Mapping):
+        return standard
+    rates: Final = cast(Mapping[object, object], registered)  # cast-ok: runtime check leaves key and value types open
+    exact: Final = parse_off_peak_rate(rates.get(_SERVICE_TIER_TO_COST_KEY_SUFFIX.get(service_tier.lower())))
+    return standard if exact is None else exact
+
+
+def parse_scheduled_rate(value: object) -> float | None:
+    """Validate a per-unit price before using it in scheduled rate precedence."""
+    rate: Final = parse_off_peak_rate(value)
+    return rate if rate is not None and rate >= 0 and math.isfinite(rate) else None
+
+
+def is_active_scheduled_price_window(off_peak: object) -> bool:
+    """Identify a scheduled window that reservation should price using the billing resolver."""
+    if not isinstance(off_peak, Mapping):
+        return False
+    window: Final = cast(Mapping[str, object], off_peak)  # cast-ok: pricing keys are strings
+    return (
+        "_registered_reasoning_by_tier" in window or window.get("_validated_scheduled_rates") is True
+    ) and _is_off_peak(window)
+
+
 def _off_peak_rate(off_peak: Mapping[str, object], key: str, standard_rate: float) -> float:
-    parsed: Final = _parse_off_peak_rate(off_peak.get(key))
+    parsed: Final = parse_off_peak_rate(off_peak.get(key))
     return standard_rate if parsed is None else parsed
 
 
@@ -581,7 +654,7 @@ def apply_off_peak_pricing(model_info: ModelInfo, current_time: datetime | None,
     off_peak: Final = _open_off_peak_block(model_info, current_time)
     if off_peak is None:
         return rates
-    off_peak_reasoning_rate: Final = _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+    off_peak_reasoning_rate: Final = parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
     return TokenRates(
         input_rate=_off_peak_rate(off_peak, "input_cost_per_token", rates.input_rate),
         output_rate=_off_peak_rate(off_peak, "output_cost_per_token", rates.output_rate),
@@ -648,7 +721,7 @@ def _get_token_base_cost(
     Returns:
         Tuple[float, float, float, float] - (prompt_cost, completion_cost, cache_creation_cost, cache_read_cost)
     """
-    tiered_base_costs: Final = _get_tiered_base_costs(model_info=model_info, usage=usage)
+    tiered_base_costs: Final = _get_tiered_base_costs(model_info=model_info, usage=usage, service_tier=service_tier)
     if tiered_base_costs is not None:
         return _apply_off_peak_to_base_costs(model_info, current_time, tiered_base_costs)
 
@@ -681,10 +754,12 @@ def _get_token_base_cost(
     # Optimization: collect threshold keys first to avoid sorting all model_info keys.
     # Standard thresholds and thresholds suffixed for this request's service tier both count.
     tier_key_suffix: Final = get_service_tier_cost_key("", service_tier)
+    threshold_prefixes: Final = tuple(f"{prefix}_above_" for prefix in _BATCH_RATE_PREFIXES)
     threshold_keys: Final = [
         k
         for k in model_info
-        if k.startswith("input_cost_per_token_above_")
+        if k.startswith(threshold_prefixes)
+        and "_tokens" in k
         and (
             not k.endswith(_NON_STANDARD_THRESHOLD_SUFFIXES) or (tier_key_suffix != "" and k.endswith(tier_key_suffix))
         )
@@ -692,12 +767,12 @@ def _get_token_base_cost(
 
     # Only sort the threshold keys (typically 1-2 keys instead of 66+)
     threshold: float | None = None
-    for key in sorted(threshold_keys, key=_parse_above_token_threshold, reverse=True):
+    for key in sorted(threshold_keys, key=_parse_above_token_threshold):
         value = model_info.get(key)
         if value is not None:
             try:
                 # Handle both formats: _above_128k_tokens and _above_128_tokens
-                threshold_str = key.split("_above_")[1].split("_tokens")[0]
+                threshold_str = key.rsplit("_above_", 1)[1].split("_tokens")[0]
                 threshold = _parse_above_token_threshold(key)
                 if _prompt_exceeds_threshold(usage.prompt_tokens, threshold, threshold_is_inclusive):
                     # Prefer a service_tier-specific above-threshold key when available,
@@ -710,7 +785,7 @@ def _get_token_base_cost(
                             service_tier,
                         )
                         if service_tier
-                        else key
+                        else f"input_cost_per_token_above_{threshold_str}_tokens"
                     )
                     prompt_base_cost = cast(
                         float,
@@ -766,8 +841,6 @@ def _get_token_base_cost(
                     )
 
                     cache_read_cost = get_cost_per_unit(model_info, cache_read_tiered_key, cache_read_cost)
-
-                    break
             except (IndexError, ValueError):
                 continue
             except Exception:
@@ -1086,6 +1159,59 @@ def parse_completion_tokens_details(usage: Usage) -> CompletionTokensDetailsResu
     )
 
 
+def get_modality_token_cost_key(
+    model_info: ModelInfo,
+    cost_key: str,
+    prompt_tokens: int,
+    *,
+    threshold_is_inclusive: bool = False,
+) -> str:
+    suffix: Final = next((suffix for suffix in _NON_STANDARD_THRESHOLD_SUFFIXES if cost_key.endswith(suffix)), "")
+    base_key: Final = cost_key.removesuffix(suffix)
+    threshold_key: Final = max(
+        (
+            key
+            for key in model_info
+            if key.startswith(f"{base_key}_above_")
+            and key.endswith(("_tokens", f"_tokens{suffix}"))
+            and model_info.get(key) is not None
+            and _prompt_exceeds_threshold(prompt_tokens, _parse_above_token_threshold(key), threshold_is_inclusive)
+        ),
+        key=_parse_above_token_threshold,
+        default=None,
+    )
+    if threshold_key is None:
+        return cost_key
+    return f"{threshold_key.removesuffix(suffix)}{suffix}"
+
+
+def _modality_token_cost(
+    model_info: ModelInfo,
+    modality_cost_key: str,
+    tokens: int,
+    prompt_base_cost: float,
+    service_tier: str | None,
+    *,
+    prompt_tokens: int = 0,
+    threshold_is_inclusive: bool = False,
+) -> float:
+    """
+    Audio, image and video prompt tokens bill at their modality rate when the model has one.
+    Without one they are ordinary prompt tokens, so they bill at `prompt_base_cost`, which
+    `_get_token_base_cost` has already resolved for the service tier and long-context tier.
+    """
+    cost_key: Final = get_modality_token_cost_key(
+        model_info,
+        get_service_tier_cost_key(modality_cost_key, service_tier),
+        prompt_tokens,
+        threshold_is_inclusive=threshold_is_inclusive,
+    )
+    standard_key: Final = cost_key.removesuffix(get_service_tier_cost_key("", service_tier))
+    if model_info.get(cost_key) is None and model_info.get(standard_key) is None:
+        return float(tokens) * prompt_base_cost
+    return calculate_cost_component(model_info, cost_key, tokens)
+
+
 def _calculate_input_cost(
     prompt_tokens_details: PromptTokensDetailsResult,
     model_info: ModelInfo,
@@ -1094,11 +1220,20 @@ def _calculate_input_cost(
     cache_creation_cost: float,
     cache_creation_cost_above_1hr: float,
     service_tier: str | None = None,
+    *,
+    prompt_tokens: int = 0,
+    threshold_is_inclusive: bool = False,
 ) -> float:
     """
     Calculates the input cost for a given model, prompt tokens, and completion tokens.
+
+    A model priced per character (`input_cost_per_character`) bills the reported character count
+    in place of its text tokens, so the same prompt is never charged under both units.
     """
-    prompt_cost = float(prompt_tokens_details["text_tokens"]) * prompt_base_cost
+    bills_characters: Final = (
+        prompt_tokens_details["character_count"] > 0 and model_info.get("input_cost_per_character") is not None
+    )
+    prompt_cost = 0.0 if bills_characters else float(prompt_tokens_details["text_tokens"]) * prompt_base_cost
 
     ### CACHE READ COST - Now uses tiered pricing
     cache_hit_audio_tokens: Final = prompt_tokens_details["cache_hit_audio_tokens"]
@@ -1116,28 +1251,39 @@ def _calculate_input_cost(
     if prompt_tokens_details["audio_tokens"] and not (
         prompt_tokens_details["audio_length_seconds"] and model_info.get("input_cost_per_audio_per_second") is not None
     ):
-        audio_cost_key: Final = get_service_tier_cost_key("input_cost_per_audio_token", service_tier)
-        prompt_cost += calculate_cost_component(model_info, audio_cost_key, prompt_tokens_details["audio_tokens"])
+        prompt_cost += _modality_token_cost(
+            model_info,
+            "input_cost_per_audio_token",
+            prompt_tokens_details["audio_tokens"],
+            prompt_base_cost,
+            service_tier,
+            prompt_tokens=prompt_tokens,
+            threshold_is_inclusive=threshold_is_inclusive,
+        )
 
     ### IMAGE TOKEN COST
     if prompt_tokens_details["image_tokens"] and not (
         prompt_tokens_details["image_count"] and model_info.get("input_cost_per_image") is not None
     ):
-        # For image token costs:
-        # First check if input_cost_per_image_token is available. If not, default to generic input_cost_per_token.
-        image_token_cost_key = "input_cost_per_image_token"
-        if model_info.get(image_token_cost_key) is None:
-            image_token_cost_key = "input_cost_per_token"
-        prompt_cost += calculate_cost_component(model_info, image_token_cost_key, prompt_tokens_details["image_tokens"])
+        prompt_cost += _modality_token_cost(
+            model_info,
+            "input_cost_per_image_token",
+            prompt_tokens_details["image_tokens"],
+            prompt_base_cost,
+            service_tier,
+        )
 
     ### VIDEO TOKEN COST
     if prompt_tokens_details["video_tokens"] and not (
         prompt_tokens_details["video_length_seconds"] and model_info.get("input_cost_per_video_per_second") is not None
     ):
-        video_token_cost_key = "input_cost_per_video_token"
-        if model_info.get(video_token_cost_key) is None:
-            video_token_cost_key = "input_cost_per_token"
-        prompt_cost += calculate_cost_component(model_info, video_token_cost_key, prompt_tokens_details["video_tokens"])
+        prompt_cost += _modality_token_cost(
+            model_info,
+            "input_cost_per_video_token",
+            prompt_tokens_details["video_tokens"],
+            prompt_base_cost,
+            service_tier,
+        )
 
     ### CACHE WRITING COST - Now uses tiered pricing
     if (
@@ -1267,6 +1413,13 @@ def get_provider_specific_geo_multiplier(model_info: ModelInfo, usage: Usage) ->
     return float(provider_specific_entry.get(inference_geo.lower(), 1.0))
 
 
+def get_provider_specific_speed_multiplier(model_info: ModelInfo, usage: Usage) -> float:
+    provider_specific_entry: Final = model_info.get("provider_specific_entry")
+    if getattr(usage, "speed", None) != "fast" or not provider_specific_entry:
+        return 1.0
+    return float(provider_specific_entry.get("fast", 1.0))
+
+
 def _resolve_reasoning_token_cost(
     model_info: ModelInfo,
     service_tier: str | None,
@@ -1292,12 +1445,12 @@ def _resolve_billed_reasoning_rate(
     current_time: datetime | None,
 ) -> float:
     off_peak: Final = _open_off_peak_block(model_info, current_time)
-    off_peak_reasoning_rate: Final = (
-        None if off_peak is None else _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
-    )
+    off_peak_reasoning_rate: Final = None if off_peak is None else _off_peak_reasoning_rate(off_peak, service_tier)
     if off_peak_reasoning_rate is not None:
         return off_peak_reasoning_rate
-    tiered_reasoning_rate: Final = _get_tiered_reasoning_rate(model_info=model_info, usage=usage)
+    tiered_reasoning_rate: Final = _get_tiered_reasoning_rate(
+        model_info=model_info, usage=usage, service_tier=service_tier, completion_base_cost=completion_base_cost
+    )
     if tiered_reasoning_rate is not None:
         return tiered_reasoning_rate
     return _resolve_reasoning_token_cost(
@@ -1424,6 +1577,8 @@ def generic_cost_per_token(
         cache_creation_cost=cache_creation_cost,
         cache_creation_cost_above_1hr=cache_creation_cost_above_1hr,
         service_tier=service_tier,
+        prompt_tokens=usage.prompt_tokens,
+        threshold_is_inclusive=_uses_inclusive_token_thresholds(custom_llm_provider),
     )
 
     ## CALCULATE OUTPUT COST
@@ -1481,11 +1636,9 @@ def generic_cost_per_token(
 
     ## IMAGE COST
     if not is_text_tokens_total and image_tokens and image_tokens > 0:
-        _output_cost_per_image_token = get_cost_per_unit(resolved_model_info, "output_cost_per_image_token", None)
-        _output_cost_per_image_token = (
-            _output_cost_per_image_token if _output_cost_per_image_token is not None else completion_base_cost
-        )
-        completion_cost += float(image_tokens) * _output_cost_per_image_token
+        image_cost_key: Final = get_service_tier_cost_key("output_cost_per_image_token", service_tier)
+        image_rate: Final = get_cost_per_unit(resolved_model_info, image_cost_key, None)
+        completion_cost += float(image_tokens) * (completion_base_cost if image_rate is None else image_rate)
 
     ## VIDEO COST
     if not is_text_tokens_total and video_tokens and video_tokens > 0:
@@ -1631,6 +1784,7 @@ def _cost_map_billed_rates(
         get_regional_uplift_multiplier(model_info, data_residency)
         * get_vertex_regional_endpoint_uplift(model_info, vertex_location)
         * get_provider_specific_geo_multiplier(model_info=model_info, usage=usage)
+        * get_provider_specific_speed_multiplier(model_info=model_info, usage=usage)
     )
     return BilledTokenRates(
         input_cost_per_token=prompt_base_cost,
@@ -1654,20 +1808,23 @@ def get_billed_token_rates(
     vertex_location: str | None = None,
     current_time: datetime | None = None,
     custom_cost_per_token: CostPerToken | None = None,
+    model_info: ModelInfo | None = None,
 ) -> BilledTokenRates | None:
     """Rates the cost calculator bills ``usage`` at, resolved exactly as the totals and the token-type
     breakdown resolve them. None when the model's pricing cannot be resolved."""
     if custom_cost_per_token is not None:
         return _custom_pricing_rates(custom_cost_per_token)
     try:
-        model_info: Final = apply_provider_cache_read_default(
-            get_model_info(model=model, custom_llm_provider=custom_llm_provider),
+        resolved_model_info: Final = apply_provider_cache_read_default(
+            model_info
+            if model_info is not None
+            else get_model_info(model=model, custom_llm_provider=custom_llm_provider),
             custom_llm_provider,
         )
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model: no rates
         return None
     return _cost_map_billed_rates(
-        model_info=model_info,
+        model_info=resolved_model_info,
         usage=usage,
         custom_llm_provider=custom_llm_provider,
         service_tier=service_tier,
@@ -1686,6 +1843,7 @@ def get_token_type_cost_breakdown(
     vertex_location: str | None = None,
     current_time: datetime | None = None,
     custom_cost_per_token: CostPerToken | None = None,
+    model_info: ModelInfo | None = None,
 ) -> TokenTypeCostBreakdown:
     """
     Provider-agnostic cost of reasoning and cache tokens, derived from the usage
@@ -1710,6 +1868,7 @@ def get_token_type_cost_breakdown(
         vertex_location=vertex_location,
         current_time=current_time,
         custom_cost_per_token=custom_cost_per_token,
+        model_info=model_info,
     )
     if rates is None:
         return TokenTypeCostBreakdown(0.0, 0.0, 0.0)
@@ -1795,6 +1954,7 @@ def calculate_image_response_cost_from_usage(
     custom_llm_provider: str,
     model_info: ModelInfo | None = None,
     vertex_location: str | None = None,
+    service_tier: str | None = None,
 ) -> float | None:
     """
     Calculate image generation cost from usage metadata when available.
@@ -1842,28 +2002,22 @@ def calculate_image_response_cost_from_usage(
         else completion_tokens_details_attr
     )
 
-    if output_tokens_details is None:
-        completion_tokens_details = CompletionTokensDetailsWrapper(
-            text_tokens=0,
-            image_tokens=completion_tokens,
-            reasoning_tokens=0,
-            audio_tokens=0,
-        )
-    else:
-        text_tokens = _get_token_detail_value(output_tokens_details, "text_tokens") or 0
-        image_tokens: Final = _get_token_detail_value(output_tokens_details, "image_tokens") or 0
-        audio_tokens: Final = _get_token_detail_value(output_tokens_details, "audio_tokens") or 0
-        reasoning_tokens: Final = _get_token_detail_value(output_tokens_details, "reasoning_tokens") or 0
-        known_output_tokens: Final = text_tokens + image_tokens + audio_tokens + reasoning_tokens
-        if completion_tokens > known_output_tokens:
-            text_tokens += completion_tokens - known_output_tokens
-
-        completion_tokens_details = CompletionTokensDetailsWrapper(
-            text_tokens=text_tokens,
-            image_tokens=image_tokens,
-            reasoning_tokens=reasoning_tokens,
-            audio_tokens=audio_tokens,
-        )
+    text_tokens: Final = _get_token_detail_value(output_tokens_details, "text_tokens") or 0
+    image_tokens: Final = _get_token_detail_value(output_tokens_details, "image_tokens") or 0
+    audio_tokens: Final = _get_token_detail_value(output_tokens_details, "audio_tokens") or 0
+    reasoning_tokens: Final = _get_token_detail_value(output_tokens_details, "reasoning_tokens") or 0
+    has_output_modalities: Final = any(
+        _get_token_detail_value(output_tokens_details, modality) is not None
+        for modality in ("text_tokens", "image_tokens", "audio_tokens")
+    )
+    unitemized_tokens: Final = max(completion_tokens - text_tokens - image_tokens - audio_tokens - reasoning_tokens, 0)
+    unitemized_image_tokens: Final = unitemized_tokens if not has_output_modalities and image_response.data else 0
+    completion_tokens_details: Final = CompletionTokensDetailsWrapper(
+        text_tokens=text_tokens + unitemized_tokens - unitemized_image_tokens,
+        image_tokens=image_tokens + unitemized_image_tokens,
+        reasoning_tokens=reasoning_tokens,
+        audio_tokens=audio_tokens,
+    )
 
     normalized_usage: Final = Usage(
         prompt_tokens=prompt_tokens,
@@ -1879,6 +2033,7 @@ def calculate_image_response_cost_from_usage(
         custom_llm_provider=custom_llm_provider,
         model_info=model_info,
         vertex_location=vertex_location,
+        service_tier=service_tier,
     )
     return prompt_cost + completion_cost
 
@@ -1916,6 +2071,58 @@ def calculate_image_response_web_search_cost(
     )
 
 
+class _ModelPricedImageCostCalculator(Protocol):
+    def __call__(self, model: str, image_response: ImageResponse, model_info: ModelInfo | None = None) -> float: ...
+
+
+_FLAT_OUTPUT_IMAGE_PRICE: Final[frozenset[str]] = frozenset({"output_cost_per_image"})
+_VOLCENGINE_OUTPUT_IMAGE_PRICES: Final[frozenset[str]] = frozenset(
+    {"output_cost_per_image", "output_cost_per_image_1K", "output_cost_per_image_2K"}
+)
+
+
+def _deployment_prices_images_without_an_output_price(
+    pricing: ModelInfo | None, output_prices: frozenset[str] = _FLAT_OUTPUT_IMAGE_PRICE
+) -> bool:
+    return pricing is not None and (
+        "input_cost_per_pixel" in pricing or ("input_cost_per_image" in pricing and output_prices.isdisjoint(pricing))
+    )
+
+
+def _model_priced_image_cost_calculator(
+    custom_llm_provider: str | None, pricing: ModelInfo | None
+) -> _ModelPricedImageCostCalculator | None:
+    match custom_llm_provider:
+        case litellm.LlmProviders.RECRAFT.value:
+            from litellm.llms.recraft.cost_calculator import cost_calculator as recraft_image_cost_calculator
+
+            return recraft_image_cost_calculator
+        case litellm.LlmProviders.AIML.value:
+            from litellm.llms.aiml.image_generation.cost_calculator import cost_calculator as aiml_image_cost_calculator
+
+            return aiml_image_cost_calculator
+        case litellm.LlmProviders.COMETAPI.value:
+            from litellm.llms.cometapi.image_generation.cost_calculator import (
+                cost_calculator as cometapi_image_cost_calculator,
+            )
+
+            return cometapi_image_cost_calculator
+        case litellm.LlmProviders.RUNWAYML.value:
+            from litellm.llms.runwayml.cost_calculator import cost_calculator as runwayml_image_cost_calculator
+
+            return runwayml_image_cost_calculator
+        case litellm.LlmProviders.VOLCENGINE.value:
+            if _deployment_prices_images_without_an_output_price(pricing, _VOLCENGINE_OUTPUT_IMAGE_PRICES):
+                return None
+            from litellm.llms.volcengine.image_generation.cost_calculator import (
+                cost_calculator as volcengine_image_cost_calculator,
+            )
+
+            return volcengine_image_cost_calculator
+        case _:
+            return None
+
+
 class CostCalculatorUtils:
     @staticmethod
     def call_type_has_image_response(call_type: str) -> bool:
@@ -1943,6 +2150,7 @@ class CostCalculatorUtils:
         call_type: str | None = None,
         model_info: ModelInfo | None = None,
         vertex_location: str | None = None,
+        service_tier: str | None = None,
     ) -> float:
         """
         Route the image generation cost calculator based on the custom_llm_provider
@@ -1962,9 +2170,6 @@ class CostCalculatorUtils:
         from litellm.llms.gemini.image_generation.cost_calculator import (
             cost_calculator as gemini_image_cost_calculator,
         )
-        from litellm.llms.recraft.cost_calculator import (
-            cost_calculator as recraft_image_cost_calculator,
-        )
         from litellm.llms.vertex_ai.image_generation.cost_calculator import (
             cost_calculator as vertex_ai_image_cost_calculator,
         )
@@ -1977,7 +2182,10 @@ class CostCalculatorUtils:
         )
         resolved_n: Final = n if n is not None else (len(completion_response.data) if completion_response.data else 0)
         pricing: Final = deployment_pricing(model_info)
+        model_priced_calculator: Final = _model_priced_image_cost_calculator(custom_llm_provider, pricing)
 
+        if model_priced_calculator is not None:
+            return model_priced_calculator(model=model, image_response=completion_response, model_info=pricing)
         if custom_llm_provider == litellm.LlmProviders.VERTEX_AI.value:
             if isinstance(completion_response, ImageResponse):
                 return vertex_ai_image_cost_calculator(
@@ -1985,6 +2193,7 @@ class CostCalculatorUtils:
                     image_response=completion_response,
                     model_info=pricing,
                     vertex_location=vertex_location,
+                    service_tier=service_tier,
                 )
         elif custom_llm_provider == litellm.LlmProviders.BEDROCK.value:
             if isinstance(completion_response, ImageResponse):
@@ -1995,36 +2204,6 @@ class CostCalculatorUtils:
                     optional_params=optional_params,
                 )
             raise TypeError("completion_response must be of type ImageResponse for bedrock image cost calculation")
-        elif custom_llm_provider == litellm.LlmProviders.RECRAFT.value:
-            from litellm.llms.recraft.cost_calculator import (
-                cost_calculator as recraft_image_cost_calculator,
-            )
-
-            return recraft_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                model_info=pricing,
-            )
-        elif custom_llm_provider == litellm.LlmProviders.AIML.value:
-            from litellm.llms.aiml.image_generation.cost_calculator import (
-                cost_calculator as aiml_image_cost_calculator,
-            )
-
-            return aiml_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                model_info=pricing,
-            )
-        elif custom_llm_provider == litellm.LlmProviders.COMETAPI.value:
-            from litellm.llms.cometapi.image_generation.cost_calculator import (
-                cost_calculator as cometapi_image_cost_calculator,
-            )
-
-            return cometapi_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                model_info=pricing,
-            )
         elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
             if call_type in (
                 CallTypes.image_edit.value,
@@ -2068,23 +2247,13 @@ class CostCalculatorUtils:
                 optional_params=optional_params,
                 model_info=pricing,
             )
-        elif custom_llm_provider == litellm.LlmProviders.RUNWAYML.value:
-            from litellm.llms.runwayml.cost_calculator import (
-                cost_calculator as runwayml_image_cost_calculator,
-            )
-
-            return runwayml_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                model_info=pricing,
-            )
-        elif (
-            custom_llm_provider == litellm.LlmProviders.OPENAI.value
-            or custom_llm_provider == litellm.LlmProviders.AZURE.value
+        elif custom_llm_provider in (
+            litellm.LlmProviders.OPENAI.value,
+            litellm.LlmProviders.AZURE.value,
+            litellm.LlmProviders.MINIMAX.value,
         ):
-            # gpt-image models use token-based pricing.
             model_lower: Final = model.lower()
-            if "gpt-image" in model_lower:
+            if "gpt-image" in model_lower or custom_llm_provider == litellm.LlmProviders.MINIMAX.value:
                 from litellm.llms.openai.image_generation.cost_calculator import (
                     cost_calculator as openai_gpt_image_cost_calculator,
                 )

@@ -8,13 +8,19 @@ import copy
 import json
 import os
 import re
+from collections.abc import AsyncIterator, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
+import aiohttp
 from aiohttp import web
+from aiohttp.client_proto import ResponseHandler
 from aiohttp.test_utils import TestServer
 import pytest
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 
 import litellm
@@ -24,9 +30,13 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     PresidioPerRequestConfig,
     OPTIONAL_PresidioPIIMasking,
+    _classify_completed_frames,
+    _coalesce_first_sse_frame,
+    _SsePreface,
 )
 from litellm.exceptions import GuardrailRaisedException
 from litellm.types.guardrails import LitellmParams, PiiAction, PiiEntityType
+from litellm.types.proxy.guardrails.guardrail_hooks.presidio import PresidioAnalyzeRequest, PresidioAnalyzeResponseItem
 from litellm.types.utils import Choices, Delta, Message, ModelResponse, StreamingChoices
 from litellm.exceptions import BlockedPiiEntityError
 
@@ -2487,6 +2497,180 @@ async def test_apply_to_output_streaming_anthropic_sse_bytes_masks_text_split_ac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_frame", [True, False], ids=["first-frame", "after-block-start"])
+@pytest.mark.parametrize("padding", [b"[" * 100_000 + b"]" * 100_000, b"9" * 5000], ids=["deep", "huge-number"])
+async def test_apply_to_output_streaming_anthropic_sse_refuses_a_text_event_it_cannot_decode(padding, first_frame):
+    guardrail = OPTIONAL_PresidioPIIMasking(
+        mock_testing=True,
+        apply_to_output=True,
+        mock_redacted_text={"text": "<CREDIT_CARD>"},
+    )
+    hidden_card_chunk = (
+        b'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, '
+        b'"delta": {"type": "text_delta", "text": "4111 1111 1111 1111"}, "padding": ' + padding + b"}\n\n"
+    )
+    opening_chunks = [
+        _anthropic_sse(
+            "message_start",
+            {"type": "message_start", "message": {"id": "msg_1", "model": "claude", "content": [], "usage": {}}},
+        ),
+        _anthropic_sse(
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+    ]
+    closing_chunks = [
+        _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _anthropic_sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}),
+        _anthropic_sse("message_stop", {"type": "message_stop"}),
+    ]
+    byte_chunks = (
+        [hidden_card_chunk, *opening_chunks, *closing_chunks]
+        if first_frame
+        else [*opening_chunks, hidden_card_chunk, *closing_chunks]
+    )
+
+    async def mock_stream():
+        for b in byte_chunks:
+            yield b
+
+    collected = []
+
+    async def collect():
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=mock_stream(),
+            request_data={},
+        ):
+            collected.append(chunk)
+
+    with pytest.raises(GuardrailRaisedException):
+        await collect()
+
+    assert b"4111" not in b"".join(collected)
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_anthropic_sse_masks_past_a_leading_non_object_frame():
+    guardrail = OPTIONAL_PresidioPIIMasking(
+        mock_testing=True,
+        apply_to_output=True,
+        mock_redacted_text={"text": "<CREDIT_CARD>"},
+    )
+    byte_chunks = [
+        b"data: 5\n\n",
+        _anthropic_sse(
+            "message_start",
+            {"type": "message_start", "message": {"id": "msg_1", "model": "claude", "content": [], "usage": {}}},
+        ),
+        _anthropic_sse(
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        _anthropic_sse(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "4111 1111 1111 1111"}},
+        ),
+        _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _anthropic_sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}),
+        _anthropic_sse("message_stop", {"type": "message_stop"}),
+    ]
+
+    async def mock_stream():
+        for b in byte_chunks:
+            yield b
+
+    collected = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=mock_stream(),
+            request_data={},
+        )
+    ]
+
+    assert b"4111" not in b"".join(collected)
+    assert "".join(text for _, text in _anthropic_text_deltas(collected)) == "<CREDIT_CARD>"
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_many_leading_non_object_reads_still_mask():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        mock_testing=True,
+        apply_to_output=True,
+        mock_redacted_text={"text": "<CREDIT_CARD>"},
+    )
+    leading_reads: Final = 7000
+    byte_chunks: Final = (
+        *([b"data: 5\n\n"] * leading_reads),
+        _anthropic_sse(
+            "message_start",
+            {"type": "message_start", "message": {"id": "msg_1", "model": "claude", "content": [], "usage": {}}},
+        ),
+        _anthropic_sse(
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        _anthropic_sse(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "4111 1111 1111 1111"}},
+        ),
+        _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _anthropic_sse("message_stop", {"type": "message_stop"}),
+    )
+
+    async def mock_stream():
+        for b in byte_chunks:
+            yield b
+
+    collected: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=mock_stream(),
+            request_data={},
+        )
+    ]
+
+    assert b"4111" not in b"".join(collected)
+    assert "".join(text for _, text in _anthropic_text_deltas(collected)) == "<CREDIT_CARD>"
+
+
+@pytest.mark.asyncio
+async def test_coalesce_first_sse_frame_classifies_each_read_only_once():
+    reads: Final = (
+        b": keepalive\n\n",
+        b"data: 5\n",
+        b"\ndata: 6\r\n\r",
+        b"\ndata: 7\n\nda",
+        b"ta: 8\r\r",
+        b'data: {"type": "ping"}\n\n',
+    )
+    classified_per_read: Final[list[tuple[bytes, bytes]]] = []
+
+    def recording_classifier(pending: bytearray, classified: int, appended: int) -> tuple[bytes, bytes, int]:
+        result: Final = _classify_completed_frames(pending, classified, appended)
+        classified_per_read.append(result[:2])
+        return result
+
+    async def upstream() -> AsyncIterator[object]:
+        for chunk in reads:
+            yield chunk
+
+    forwarded: Final = [chunk async for chunk in _coalesce_first_sse_frame(upstream(), recording_classifier)]
+
+    assert classified_per_read == [
+        (b": keepalive\n\n", b""),
+        (b"", b""),
+        (b"", b"data: 5\n\n"),
+        (b"", b"data: 6\r\n\r\ndata: 7\n\n"),
+        (b"", b"data: 8\r\r"),
+        (b"", b'data: {"type": "ping"}\n\n'),
+    ]
+    assert forwarded == [_SsePreface(b": keepalive\n\n"), b"".join(reads[1:])]
+
+
+@pytest.mark.asyncio
 async def test_apply_to_output_streaming_anthropic_sse_bytes_without_pii_are_forwarded_unchanged():
     guardrail = OPTIONAL_PresidioPIIMasking(
         mock_testing=True,
@@ -3403,6 +3587,24 @@ def test_unmask_sse_bytes_chunk_handles_malformed_json():
     chunk = b"data: {not valid json}\n\n"
     result = OPTIONAL_PresidioPIIMasking._unmask_sse_bytes_chunk(chunk, {"<PERSON_1>": "Bobby"})
     assert result == chunk
+
+
+@pytest.mark.parametrize(
+    "undecodable_payload",
+    [b"9" * 5000, b"[" * 100_000 + b"]" * 100_000],
+    ids=["huge-number", "deep-nesting"],
+)
+def test_unmask_sse_bytes_chunk_unmasks_the_next_event_past_one_it_cannot_decode(undecodable_payload: bytes):
+    undecodable_line = b"data: " + undecodable_payload
+    masked_delta = b'data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi <PERSON_1>"}}'
+
+    result = OPTIONAL_PresidioPIIMasking._unmask_sse_bytes_chunk(
+        undecodable_line + b"\n\n" + masked_delta + b"\n\n", {"<PERSON_1>": "Bobby"}
+    )
+
+    undecodable_out, delta_out = result.split(b"\n\n")[:2]
+    assert undecodable_out == undecodable_line
+    assert json.loads(delta_out.removeprefix(b"data: "))["delta"]["text"] == "Hi Bobby"
 
 
 def test_unmask_sse_bytes_chunk_handles_unicode_decode_error():
@@ -4575,3 +4777,251 @@ async def test_presidio_language_configuration_with_per_request_override():
 
     assert analyze_request_default["language"] == "de"
     assert analyze_request_default["text"] == test_text
+
+
+_CARD_NUMBER: Final = "4111-1111-1111-1111"
+_EMAIL: Final = "test@example.com"
+_BLOCK_CARD_MASK_EMAIL: Final = {
+    PiiEntityType.CREDIT_CARD: PiiAction.BLOCK,
+    PiiEntityType.EMAIL_ADDRESS: PiiAction.MASK,
+}
+
+
+class _PresidioAnonymizeRequest(TypedDict):
+    text: ReadOnly[str]
+
+
+class _PresidioAnonymizeReply(TypedDict):
+    text: ReadOnly[str]
+    items: ReadOnly[tuple[()]]
+
+
+_ANALYZE_REQUEST: Final = TypeAdapter(PresidioAnalyzeRequest)
+_ANONYMIZE_REQUEST: Final = TypeAdapter(_PresidioAnonymizeRequest)
+
+
+def _card_and_email_spans(text: str) -> tuple[PresidioAnalyzeResponseItem, ...]:
+    return tuple(
+        PresidioAnalyzeResponseItem(
+            entity_type=entity_type,
+            start=text.index(value),
+            end=text.index(value) + len(value),
+            score=1.0,
+            analysis_explanation=None,
+        )
+        for entity_type, value in (("CREDIT_CARD", _CARD_NUMBER), ("EMAIL_ADDRESS", _EMAIL))
+        if value in text
+    )
+
+
+class _InMemoryPresidioTransport(asyncio.Transport):
+    def __init__(self, protocol: ResponseHandler, analyzed: asyncio.Queue[PresidioAnalyzeRequest]) -> None:
+        super().__init__()
+        self._protocol: Final = protocol
+        self._analyzed: Final = analyzed
+        self._received = b""
+        self._closing = False
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        self._received += bytes(data)
+        head, separator, body = self._received.partition(b"\r\n\r\n")
+        if not separator:
+            return
+        request_line, *header_lines = head.decode().split("\r\n")
+        headers: Final = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in header_lines)}
+        if len(body) < int(headers.get("content-length", "0")):
+            return
+        self._received = b""
+        reply: Final = json.dumps(self._reply(request_line.split(" ")[1], body)).encode()
+        response: Final = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            + f"Content-Length: {len(reply)}\r\n\r\n".encode()
+            + reply
+        )
+        asyncio.get_running_loop().call_soon(self._protocol.data_received, response)
+
+    def _reply(self, path: str, body: bytes) -> tuple[PresidioAnalyzeResponseItem, ...] | _PresidioAnonymizeReply:
+        if path == "/analyze":
+            analyze_request: Final = _ANALYZE_REQUEST.validate_json(body)
+            self._analyzed.put_nowait(analyze_request)
+            return _card_and_email_spans(analyze_request.get("text") or "")
+        assert path == "/anonymize", path
+        return _PresidioAnonymizeReply(text=_ANONYMIZE_REQUEST.validate_json(body)["text"], items=())
+
+    def writelines(self, list_of_data: Iterable[bytes | bytearray | memoryview]) -> None:
+        self.write(b"".join(bytes(chunk) for chunk in list_of_data))
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+    def close(self) -> None:
+        if not self._closing:
+            self._closing = True
+            asyncio.get_running_loop().call_soon(self._protocol.connection_lost, None)
+
+    def abort(self) -> None:
+        self.close()
+
+    def get_extra_info(self, name: str, default: object = None) -> object:
+        return default
+
+    def can_write_eof(self) -> bool:
+        return False
+
+    def get_write_buffer_size(self) -> int:
+        return 0
+
+    def pause_reading(self) -> None:
+        return None
+
+    def resume_reading(self) -> None:
+        return None
+
+
+class _InMemoryPresidioConnector(aiohttp.BaseConnector):
+    def __init__(self, analyzed: asyncio.Queue[PresidioAnalyzeRequest]) -> None:
+        super().__init__()
+        self._analyzed: Final = analyzed
+
+    async def _create_connection(  # pyright: ignore[reportImplicitOverride]  # aiohttp's connector extension point
+        self, req: aiohttp.ClientRequest, traces: Sequence[object], timeout: aiohttp.ClientTimeout
+    ) -> ResponseHandler:
+        protocol: Final = ResponseHandler(asyncio.get_running_loop())
+        protocol.connection_made(_InMemoryPresidioTransport(protocol, self._analyzed))
+        return protocol
+
+
+def _drain(analyzed: asyncio.Queue[PresidioAnalyzeRequest]) -> tuple[PresidioAnalyzeRequest, ...]:
+    return tuple(analyzed.get_nowait() for _ in range(analyzed.qsize()))
+
+
+def _guardrail_with_in_memory_presidio(
+    analyzed: asyncio.Queue[PresidioAnalyzeRequest],
+) -> OPTIONAL_PresidioPIIMasking:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        pii_entities_config=_BLOCK_CARD_MASK_EMAIL,
+        presidio_analyzer_api_base="http://presidio-analyzer.test/",
+        presidio_anonymizer_api_base="http://presidio-anonymizer.test/",
+    )
+    guardrail._http_session = aiohttp.ClientSession(connector=_InMemoryPresidioConnector(analyzed))
+    return guardrail
+
+
+@pytest.mark.asyncio
+async def test_check_pii_raises_blocked_entity_for_card() -> None:
+    text: Final = f"My credit card number is {_CARD_NUMBER} and my email is {_EMAIL}"
+    analyzed: Final[asyncio.Queue[PresidioAnalyzeRequest]] = asyncio.Queue()
+    guardrail: Final = _guardrail_with_in_memory_presidio(analyzed)
+    try:
+        with pytest.raises(BlockedPiiEntityError) as excinfo:
+            await guardrail.check_pii(text=text, output_parse_pii=True, presidio_config=None, request_data={})
+    finally:
+        await guardrail._close_http_session()
+
+    analyze_requests: Final = _drain(analyzed)
+    assert len(analyze_requests) == 1
+    assert analyze_requests[0].get("text") == text
+    assert set(analyze_requests[0].get("entities") or ()) == set(_BLOCK_CARD_MASK_EMAIL)
+    assert excinfo.value.entity_type == PiiEntityType.CREDIT_CARD
+    assert excinfo.value.guardrail_name == guardrail.guardrail_name
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_raises_blocked_entity_for_card_message(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    user_text: Final = f"My credit card is {_CARD_NUMBER} and my email is {_EMAIL}."
+    analyzed: Final[asyncio.Queue[PresidioAnalyzeRequest]] = asyncio.Queue()
+    guardrail: Final = _guardrail_with_in_memory_presidio(analyzed)
+    try:
+        with pytest.raises(BlockedPiiEntityError) as excinfo:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=mock_user_api_key,
+                cache=mock_cache,
+                data={
+                    "messages": [
+                        {"role": "system", "content": "You are a helpful assistant."},
+                        {"role": "user", "content": user_text},
+                    ],
+                    "model": "gpt-5-mini",
+                },
+                call_type="completion",
+            )
+    finally:
+        await guardrail._close_http_session()
+
+    analyze_requests: Final = _drain(analyzed)
+    assert user_text in [payload.get("text") for payload in analyze_requests]
+    assert all(set(payload.get("entities") or ()) == set(_BLOCK_CARD_MASK_EMAIL) for payload in analyze_requests)
+    assert excinfo.value.entity_type == PiiEntityType.CREDIT_CARD
+    assert excinfo.value.guardrail_name == guardrail.guardrail_name
+
+
+@pytest.mark.asyncio
+async def test_legacy_pii_masking_config_registers_logging_only_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRESIDIO_ANALYZER_API_BASE", "http://localhost:5002")
+    monkeypatch.setenv("PRESIDIO_ANONYMIZER_API_BASE", "http://localhost:5001")
+    monkeypatch.setattr(litellm, "guardrail_name_config_map", {})
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    from litellm.proxy.guardrails.init_guardrails import initialize_guardrails
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrails_config: Final = [
+        {
+            "pii_masking": {
+                "callbacks": ["presidio"],
+                "default_on": True,
+                "logging_only": True,
+            }
+        }
+    ]
+    assert len(litellm.guardrail_name_config_map) == 0
+    initialize_guardrails(
+        guardrails_config=guardrails_config,
+        premium_user=True,
+        config_file_path="",
+        litellm_settings={"guardrails": guardrails_config},
+    )
+    assert len(litellm.guardrail_name_config_map) == 1
+
+    pii_masking_obj: Final = next(
+        (c for c in litellm.callbacks if isinstance(c, OPTIONAL_PresidioPIIMasking)),
+        None,
+    )
+    assert pii_masking_obj is not None
+    assert hasattr(pii_masking_obj, "logging_only")
+    assert pii_masking_obj.event_hook == GuardrailEventHooks.logging_only
+    assert pii_masking_obj.should_run_guardrail(
+        data={}, event_type=GuardrailEventHooks.logging_only
+    )
+
+
+async def _one_session(guardrail: OPTIONAL_PresidioPIIMasking) -> aiohttp.ClientSession:
+    async with guardrail._get_session_iterator() as session:
+        return session
+
+
+@pytest.mark.asyncio
+async def test_get_session_iterator_reuses_one_session_on_main_thread(
+    presidio_guardrail: OPTIONAL_PresidioPIIMasking,
+) -> None:
+    sessions: Final = tuple([await _one_session(presidio_guardrail) for _ in range(10)])
+    assert all(session is sessions[0] for session in sessions)
+    assert sessions[0] is presidio_guardrail._http_session
+    await presidio_guardrail._close_http_session()
+
+
+def test_get_session_iterator_reuses_one_session_per_background_loop(
+    presidio_guardrail: OPTIONAL_PresidioPIIMasking,
+) -> None:
+    async def collect_and_close() -> tuple[aiohttp.ClientSession, ...]:
+        collected: Final = tuple([await _one_session(presidio_guardrail) for _ in range(10)])
+        await collected[0].close()
+        return collected
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sessions: Final = pool.submit(asyncio.run, collect_and_close()).result()
+    assert len(sessions) == 10
+    assert all(session is sessions[0] for session in sessions)
+    assert presidio_guardrail._http_session is None

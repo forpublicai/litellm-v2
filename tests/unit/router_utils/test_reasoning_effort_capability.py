@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 import litellm
@@ -44,9 +46,9 @@ class TestProvenanceSeparatesUnknownFromNonReasoning:
 
 class TestResolveSupportedReasoningEfforts:
     def test_a_reasoning_model_with_no_flags_at_all_resolves_to_unknown(self):
-        # 689 of the map's 854 reasoning entries carry no effort flag, and the o-series, xai and
-        # bedrock nova entries among them accept neither none nor minimal, so composing a set out of
-        # the opt-out defaults alone would advertise levels those providers reject.
+        # Most of the map's reasoning entries carry no effort flag, and the o1, o3-mini, o4-mini, xai
+        # and bedrock nova entries among them accept neither none nor minimal, so composing a set out
+        # of the opt-out defaults alone would advertise levels those providers reject.
         assert resolve_supported_reasoning_efforts({"supports_reasoning": True}, deployment_is_mapped=True) is None
 
     def test_explicit_false_removes_an_opt_out_level(self):
@@ -150,12 +152,12 @@ class TestNoneLevelPolarity:
 
     def test_none_stays_opt_out_on_an_azure_model_outside_the_gpt_5_family(self):
         """AzureOpenAIGPT5Config is selected by is_model_gpt_5_model, so an azure o-series or
-        anthropic deployment never reaches the gate that refuses none and must keep the level."""
+        anthropic deployment never reaches the gate that refuses none unless its row turns none off."""
         resolved = resolve_supported_reasoning_efforts(
             {
                 "supports_reasoning": True,
                 "litellm_provider": "azure",
-                "key": "azure/o3",
+                "key": "azure/o-series-deployment",
                 "supports_max_reasoning_effort": True,
             },
             deployment_is_mapped=True,
@@ -184,6 +186,38 @@ class TestNoneLevelPolarity:
             },
             deployment_is_mapped=True,
         )
+        assert resolved is not None and "none" in resolved
+
+    def test_an_always_thinking_model_advertises_none_only_with_between_tools_thinking(self):
+        always_thinking: Final = {
+            "supports_reasoning": True,
+            "litellm_provider": "anthropic",
+            "key": "claude-opus-5-5",
+            "thinking_always_on": True,
+            "supports_xhigh_reasoning_effort": True,
+            "supports_max_reasoning_effort": True,
+        }
+        refused: Final = resolve_supported_reasoning_efforts(always_thinking, deployment_is_mapped=True)
+        accepted: Final = resolve_supported_reasoning_efforts(
+            {**always_thinking, "supports_between_tools_thinking": True}, deployment_is_mapped=True
+        )
+        assert refused is not None and "none" not in refused
+        assert accepted is not None and "none" in accepted
+
+    @pytest.mark.parametrize(
+        ("provider", "model_key"),
+        [("kyma", "kyma/claude-fable-5"), ("github_copilot", "github_copilot/claude-fable-5")],
+    )
+    def test_a_provider_that_takes_reasoning_effort_as_is_keeps_none_on_an_always_thinking_model(
+        self, provider, model_key
+    ):
+        gateway_row: Final = {
+            "supports_reasoning": True,
+            "litellm_provider": provider,
+            "key": model_key,
+            "thinking_always_on": True,
+        }
+        resolved: Final = resolve_supported_reasoning_efforts(gateway_row, deployment_is_mapped=True)
         assert resolved is not None and "none" in resolved
 
     @pytest.mark.parametrize(
@@ -312,7 +346,6 @@ class TestDeclaredEffortList:
 
 
 KIMI_K3_PASSTHROUGH_KEYS = (
-    "azure_ai/FW-Kimi-K3",
     "moonshot/kimi-k3",
     "together_ai/moonshotai/Kimi-K3",
     "fireworks_ai/kimi-k3",
@@ -334,6 +367,21 @@ class TestKimiK3AdvertisesItsDocumentedLevels:
         entry = dict(litellm.model_cost[model_key], key=model_key)
 
         assert resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) == ("low", "high", "max")
+
+    def test_the_foundry_entry_advertises_every_level_foundry_takes(self, local_model_cost_map):
+        """Foundry's Kimi K3 answered 200 for every level from none to max on a live deployment,
+        checked on 2026-11-14 for PR #51747, so its row declares all seven."""
+        entry = dict(litellm.model_cost["azure_ai/FW-Kimi-K3"], key="azure_ai/FW-Kimi-K3")
+
+        assert resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) == (
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        )
 
     def test_the_perplexity_entry_advertises_the_wider_set_it_maps_down(self, local_model_cost_map):
         """Perplexity's Agent API takes a six-value enum and maps it down internally, so this
@@ -395,22 +443,25 @@ class TestGpt6AstraAdvertisesItsDocumentedLevels:
         [
             ("azure/gpt-6-astra", "azure"),
             ("azure/us/gpt-6-astra", "azure"),
+            ("azure/eu/gpt-6-astra", "azure"),
             ("azure_ai/gpt-6-astra", "azure_ai"),
         ],
     )
-    def test_an_azure_hosted_deployment_advertises_none_but_not_max(
+    def test_an_azure_hosted_deployment_advertises_the_levels_both_its_routes_accept(
         self, local_model_cost_map, model, custom_llm_provider
     ):
-        """Microsoft hosts the same model with a different level set than OpenAI does. Verified live
-        on both Azure routes: none returns 200 with zero reasoning tokens and unlocks temperature,
-        which OpenAI's API rejects, while max returns 400 unsupported_value naming none through
-        xhigh as the levels it does take."""
+        """Verified live on 2026-10-01 against a Foundry gpt-6-astra deployment (model
+        gpt-6-astra-2026-09-03): none returns 400 unsupported_value on chat and on Responses, naming
+        low, medium, high and xhigh as the levels it takes; Responses also honors max with reasoning
+        tokens billed while chat refuses it, as OpenAI's chat does. The flag is route-blind, so the
+        row keeps max off and the advertised set stops at the level every route accepts.
+        Earlier evidence (2026-09-05, commit e79f3ec5205) had none accepted on chat; the deployment
+        no longer behaves that way."""
         from litellm.utils import get_model_info_helper
 
         model_info = dict(get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider))
 
         assert resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) == (
-            "none",
             "low",
             "medium",
             "high",

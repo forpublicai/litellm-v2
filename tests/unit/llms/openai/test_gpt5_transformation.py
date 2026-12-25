@@ -1,9 +1,12 @@
 import re
+from collections.abc import Mapping
+from typing import Final
 
 import pytest
 
 import litellm
 import litellm.main as litellm_main
+from litellm import Router
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
 from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
 from litellm.llms.openai.openai import OpenAIConfig
@@ -90,6 +93,146 @@ def test_gpt5_unsupported_params_drop(config: OpenAIConfig):
         drop_params=True,
     )
     assert "top_p" not in params
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("openai", "chat-latest"),
+        ("openai", "openai/chat-latest"),
+        ("azure", "chat-latest"),
+        ("azure", "gpt-chat-latest"),
+        ("azure", "gpt-chat-latest-gs"),
+        ("azure_ai", "gpt-chat-latest"),
+    ],
+)
+def test_chat_latest_aliases_take_the_gpt5_request_shape(custom_llm_provider: str, model: str):
+    function_tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        max_tokens=50,
+        temperature=0.2,
+        tools=[function_tool],
+        tool_choice="auto",
+        drop_params=True,
+    )
+    assert params["max_completion_tokens"] == 50
+    assert "max_tokens" not in params
+    assert "temperature" not in params
+    assert params["tool_choice"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model", "row_key"),
+    [
+        ("openai", "chat-latest", "chat-latest"),
+        ("azure", "gpt-chat-latest", "azure/gpt-chat-latest"),
+        ("azure_ai", "gpt-chat-latest", "azure_ai/gpt-chat-latest"),
+        ("azure", "gpt-chat-latest-eastus", "chat-latest"),
+        ("azure_ai", "gpt-chat-latest-2", "chat-latest"),
+    ],
+)
+@pytest.mark.parametrize("level", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_chat_latest_forwards_only_the_effort_levels_its_row_lists(
+    custom_llm_provider: str, model: str, row_key: str, level: str
+):
+    if level in litellm.model_cost[row_key]["reasoning_effort_levels"]:
+        kept: Final = litellm.get_optional_params(
+            model=model, custom_llm_provider=custom_llm_provider, reasoning_effort=level, drop_params=False
+        )
+        assert kept["reasoning_effort"] == level
+        return
+    dropped: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider=custom_llm_provider, reasoning_effort=level, drop_params=True
+    )
+    assert "reasoning_effort" not in dropped
+    with pytest.raises(litellm.utils.UnsupportedParamsError):
+        litellm.get_optional_params(
+            model=model, custom_llm_provider=custom_llm_provider, reasoning_effort=level, drop_params=False
+        )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "aihubmix"])
+def test_gpt_chat_latest_keeps_tool_choice_on_providers_without_a_row_that_flags_it(custom_llm_provider: str):
+    function_tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    params: Final = litellm.get_optional_params(
+        model="gpt-chat-latest",
+        custom_llm_provider=custom_llm_provider,
+        tools=[function_tool],
+        tool_choice="required",
+        drop_params=False,
+    )
+    assert params["tool_choice"] == "required"
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("aiml", "openai/gpt-chat-latest"),
+        ("crusoe", "gpt-chat-latest"),
+        ("github_copilot", "chat-latest"),
+        ("chatgpt", "gpt-chat-latest"),
+        ("ragflow", "chat/assistant-1/gpt-chat-latest"),
+        ("openai", "gpt-chat-latest"),
+        ("openai", "openai/gpt-chat-latest"),
+        ("openai", "my-gpt-chat-latest"),
+    ],
+)
+def test_chat_latest_names_openai_azure_and_foundry_do_not_serve_keep_the_params_they_forwarded(
+    custom_llm_provider: str, model: str
+):
+    params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        max_tokens=50,
+        stop=["END"],
+        top_p=0.5,
+        presence_penalty=0.1,
+        drop_params=False,
+    )
+    assert params["max_tokens"] == 50
+    assert params["stop"] == ["END"]
+    assert params["top_p"] == 0.5
+    assert params["presence_penalty"] == 0.1
+
+
+@pytest.mark.parametrize("model", ["gpt-chat-latest", "openai/gpt-chat-latest", "my-gpt-chat-latest"])
+def test_chat_latest_names_openai_does_not_serve_forward_the_effort_and_temperature_they_were_sent(model: str):
+    params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="openai", reasoning_effort="high", temperature=0.2, drop_params=False
+    )
+    assert params["reasoning_effort"] == "high"
+    assert params["temperature"] == 0.2
+
+
+def test_a_deployments_declared_levels_do_not_gate_its_sibling_deployments():
+    level: Final = next(
+        level
+        for level in ("none", "minimal", "low")
+        if not OpenAIGPT5Config.refuses_reasoning_effort_level("gpt-5.1", level)
+    )
+    Router(
+        model_list=[
+            {
+                "model_name": "capped",
+                "litellm_params": {"model": "openai/gpt-5.1", "api_key": "sk-test"},
+                "model_info": {"reasoning_effort_levels": ["medium", "high"]},
+            },
+            {"model_name": "uncapped", "litellm_params": {"model": "openai/gpt-5.1", "api_key": "sk-test"}},
+        ]
+    )
+    chat: Final = litellm.get_optional_params(
+        model="gpt-5.1", custom_llm_provider="openai", reasoning_effort=level, drop_params=False
+    )
+    assert chat["reasoning_effort"] == level
+    assert not OpenAIGPT5Config.row_disables_reasoning_effort_level("gpt-5.1", level)
 
 
 # GPT-5-Codex specific tests
@@ -429,6 +572,105 @@ def test_gpt5_drops_reasoning_effort_minimal_when_requested(config: OpenAIConfig
         drop_params=True,
     )
     assert "reasoning_effort" not in params
+
+
+def _chat_row_forwards(row: Mapping[str, object], level: str) -> bool:
+    """Chat polarity: max is never gated, xhigh needs an explicit true, every other level only has
+    to not be false."""
+    if level == "max":
+        return True
+    flag: Final = row.get(f"supports_{level}_reasoning_effort")
+    return flag is True if level == "xhigh" else flag is not False
+
+
+@pytest.mark.parametrize("level", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_gpt6_1_sol_forwards_exactly_the_effort_levels_its_map_row_allows(config: OpenAIConfig, level: str):
+    """The map row is the whole contract, so a new GPT-6 model is gated by its row with no code
+    change. gpt-6.1-sol's row turns none and minimal off: OpenAI lists low, medium, high, xhigh
+    and max for it (https://developers.openai.com/api/docs/models/gpt-6.1-sol, via #43910), and a
+    local proxy got OpenAI's 400 for none and minimal on both endpoints on 2026-09-30."""
+    forwarded: Final = _chat_row_forwards(litellm.model_cost["gpt-6.1-sol"], level)
+    dropped: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": level},
+        optional_params={},
+        model="gpt-6.1-sol",
+        drop_params=True,
+    )
+    assert ("reasoning_effort" in dropped) is forwarded
+    if forwarded:
+        kept: Final = config.map_openai_params(
+            non_default_params={"reasoning_effort": level},
+            optional_params={},
+            model="gpt-6.1-sol",
+            drop_params=False,
+        )
+        assert kept["reasoning_effort"] == level
+    else:
+        with pytest.raises(litellm.utils.UnsupportedParamsError):
+            config.map_openai_params(
+                non_default_params={"reasoning_effort": level},
+                optional_params={},
+                model="gpt-6.1-sol",
+                drop_params=False,
+            )
+
+
+def test_gpt6_1_sol_row_turns_none_and_minimal_off():
+    """Pinned on purpose so the row-derived test above cannot go vacuous: OpenAI lists low, medium,
+    high, xhigh and max for gpt-6.1-sol and neither none nor minimal
+    (https://developers.openai.com/api/docs/models/gpt-6.1-sol, read 2026-09-30 via #43910), and a
+    local proxy got OpenAI's 400 for both on 2026-09-30. When OpenAI adds a level, flip the row and
+    this assertion together."""
+    row: Final = litellm.model_cost["gpt-6.1-sol"]
+    assert row["supports_none_reasoning_effort"] is False
+    assert row["supports_minimal_reasoning_effort"] is False
+
+
+def _row_without_effort_flags(row: Mapping[str, object]) -> dict[str, object]:
+    return {
+        field: value
+        for field, value in row.items()
+        if not (field.startswith("supports_") and field.endswith("_reasoning_effort"))
+    }
+
+
+@pytest.mark.parametrize(
+    ("flags", "level", "forwarded"),
+    [
+        ({}, "none", True),
+        ({"supports_none_reasoning_effort": False}, "none", False),
+        ({"supports_none_reasoning_effort": True}, "none", True),
+        ({"supports_minimal_reasoning_effort": False}, "minimal", False),
+        ({"supports_max_reasoning_effort": False}, "max", True),
+        ({}, "max", True),
+        ({}, "xhigh", False),
+        ({"supports_xhigh_reasoning_effort": True}, "xhigh", True),
+        ({"supports_none_reasoning_effort": False}, "medium", True),
+    ],
+)
+def test_the_row_flags_alone_decide_whether_a_chat_level_is_forwarded(
+    config: OpenAIConfig, monkeypatch: pytest.MonkeyPatch, flags: dict[str, bool], level: str, forwarded: bool
+):
+    """Same model name, rewritten row: the gate flips with the flags and nothing else, so breaking the
+    gate fails here while the pinned test above catches the real row losing a flag."""
+    monkeypatch.setitem(
+        litellm.model_cost, "gpt-6.1-sol", {**_row_without_effort_flags(litellm.model_cost["gpt-6.1-sol"]), **flags}
+    )
+    dropped: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": level},
+        optional_params={},
+        model="gpt-6.1-sol",
+        drop_params=True,
+    )
+    assert ("reasoning_effort" in dropped) is forwarded
+    if not forwarded:
+        with pytest.raises(litellm.utils.UnsupportedParamsError):
+            config.map_openai_params(
+                non_default_params={"reasoning_effort": level},
+                optional_params={},
+                model="gpt-6.1-sol",
+                drop_params=False,
+            )
 
 
 def test_gpt5_minimal_dict_triggers_validation(config: OpenAIConfig):

@@ -5,11 +5,14 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+import respx
 from botocore.credentials import RefreshableCredentials
 
 import litellm
@@ -18,6 +21,10 @@ from litellm.integrations.code_interpreter_interception.handler import (
     CodeInterpreterInterceptionLogger,
     LITELLM_CODE_EXECUTION_TOOL_NAME,
 )
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
     BaseAudioTranscriptionConfig,
@@ -45,8 +52,10 @@ from litellm.llms.azure.videos.transformation import AzureVideoConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude3_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 from litellm.llms.anthropic.skills.transformation import AnthropicSkillsConfig
 from litellm.llms.openai.evals.transformation import OpenAIEvalsConfig
+from litellm.llms.minimax.videos.transformation import MinimaxVideoConfig
 from litellm.llms.mistral.files.transformation import MistralFilesConfig
 from litellm.llms.openai.vector_store_files.transformation import OpenAIVectorStoreFilesConfig
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig
@@ -56,9 +65,11 @@ from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
 )
+from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.integrations.custom_logger import WEBSEARCH_INTERCEPTION_PREFIX
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import ImageObject, ImageResponse, ModelResponse, TranscriptionResponse
+from litellm.types.utils import CallTypes, ImageObject, ImageResponse, ModelResponse, TranscriptionResponse
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe
 
 _ACTIVE_KEY = "_code_interpreter_interception_active"
@@ -103,6 +114,7 @@ async def test_get_search_raises_provider_http_errors(is_async: bool, status_cod
             assert "rejected request" in error.value.message
             assert error.value.headers is not None
             assert error.value.headers["retry-after"] == "7"
+            assert error.value.response.json() == {"error": "rejected request"}
 
 
 @pytest.mark.asyncio
@@ -151,6 +163,37 @@ async def test_get_search_preserves_tinyfish_http_error_formatting(is_async: boo
             )
             assert error.value.headers is not None
             assert error.value.headers["retry-after"] == "7"
+
+
+def test_a_caller_fake_stream_is_honored_and_kept_off_the_wire(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-fake-stream",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "mistral-small-latest",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    chunks: Final = list(
+        litellm.completion(
+            model="mistral/mistral-small-latest",
+            api_key="fake-mistral-key",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            fake_stream=True,
+        )
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert "fake_stream" not in sent, sent
+    assert sent.get("stream") is not True, sent
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "ok"
 
 
 def test_prepare_fake_stream_request():
@@ -350,6 +393,354 @@ def test_response_api_handler_runs_responses_pre_call_hook_before_transform():
     hook_litellm_params = transform_kwargs["litellm_params"]
     assert hook_litellm_params.get(_ACTIVE_KEY) is True
     assert hook_litellm_params.get(_SANDBOX_KEY)
+
+
+class _AgenticLoopKwargsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_kwargs: Mapping[str, object] = MappingProxyType({})
+
+    async def async_should_run_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: dict[str, object],
+    ) -> tuple[bool, dict[str, object]]:
+        self.seen_kwargs = MappingProxyType(dict(kwargs))
+        return False, {}
+
+
+class _SentRequestRecorder:
+    def __init__(self) -> None:
+        self.body: Mapping[str, object] = MappingProxyType({})
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        self.body = MappingProxyType(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 0,
+                "status": "completed",
+                "model": "gpt-4o",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+
+def test_response_api_handler_sends_no_stream_options_when_web_search_forces_a_non_streaming_call(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    sent: Final = _SentRequestRecorder()
+    recorder: Final = _AgenticLoopKwargsRecorder()
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["azure"]), recorder]
+    )
+    logging_obj: Final = Mock()
+    logging_obj.dynamic_success_callbacks = []
+
+    BaseLLMHTTPHandler().response_api_handler(
+        model="gpt-4o",
+        input="what is new in litellm?",
+        responses_api_provider_config=AzureOpenAIResponsesAPIConfig(),
+        response_api_optional_request_params={
+            "stream": True,
+            "stream_options": {"include_obfuscation": True},
+            "tools": [{"type": "web_search"}],
+        },
+        custom_llm_provider="azure",
+        litellm_params=GenericLiteLLMParams(
+            api_key="sk-test",
+            api_base="https://example.openai.azure.com",
+            api_version="2025-04-01-preview",
+            stream_options={"include_obfuscation": True},
+        ),
+        logging_obj=logging_obj,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(sent.respond))),
+    )
+
+    assert sent.body["stream"] is False
+    assert "stream_options" not in sent.body
+    assert "stream_options" not in recorder.seen_kwargs
+
+
+def _reasoning_answer_without_a_search(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "resp_upstream",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": "gpt-4o",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_upstream",
+                    "encrypted_content": "blob_upstream",
+                    "summary": [{"type": "summary_text", "text": "no search needed"}],
+                },
+                {
+                    "type": "message",
+                    "id": "msg_upstream",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+                },
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def _web_search_stream_kwargs(affinity: bool, converted_by_the_client_hook: bool) -> dict[str, object]:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "say hello"}],
+        stream=True,
+        call_type=CallTypes.responses.value,
+        start_time=time.time(),
+        litellm_call_id="web-search-stream",
+        function_id="web-search-stream",
+    )
+    return {
+        "model": "gpt-4o",
+        "input": "say hello",
+        "responses_api_provider_config": AzureOpenAIResponsesAPIConfig(),
+        "response_api_optional_request_params": {
+            "stream": not converted_by_the_client_hook,
+            "store": False,
+            "include": ["reasoning.encrypted_content"],
+            "tools": [{"type": "web_search"}],
+        },
+        "custom_llm_provider": "azure",
+        "litellm_params": GenericLiteLLMParams(
+            api_key="sk-test",
+            api_base="https://example.openai.azure.com",
+            api_version="2025-04-01-preview",
+            **{f"{WEBSEARCH_INTERCEPTION_PREFIX}_converted_stream": converted_by_the_client_hook},
+        ),
+        "logging_obj": logging_obj,
+        "litellm_metadata": {"encrypted_content_affinity_enabled": affinity, "model_info": {"id": "deploy-b"}},
+    }
+
+
+def _assert_streamed_ids_carry_the_deployment(events: Sequence[object], affinity: bool) -> None:
+    done_reasoning: Final = next(
+        event.item
+        for event in events
+        if getattr(event, "type", None) == "response.output_item.done" and event.item.type == "reasoning"
+    )
+    completed: Final = next(event.response for event in events if getattr(event, "type", None) == "response.completed")
+    assert (done_reasoning.id, done_reasoning.encrypted_content) == (
+        (completed.output[0].id, completed.output[0].encrypted_content)
+    )
+    assert ResponsesAPIRequestUtils.decode_encrypted_item_id(done_reasoning.id) == (
+        {"model_id": "deploy-b", "item_id": "rs_upstream"} if affinity else None
+    )
+    assert ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(done_reasoning.encrypted_content) == (
+        "deploy-b" if affinity else None,
+        "blob_upstream",
+    )
+    assert ResponsesAPIRequestUtils.decode_responses_api_response_id(completed.id) == {
+        "custom_llm_provider": "azure",
+        "model_id": "deploy-b",
+        "response_id": "resp_upstream",
+    }
+
+
+@pytest.mark.parametrize("affinity", [True, False], ids=["affinity-on", "affinity-off"])
+def test_web_search_stream_answered_without_a_search_carries_the_deployment_ids(
+    affinity: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["azure"])])
+
+    streamed: Final = BaseLLMHTTPHandler().response_api_handler(
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_reasoning_answer_without_a_search))),
+        **_web_search_stream_kwargs(affinity, converted_by_the_client_hook=False),
+    )
+
+    assert isinstance(streamed, MockResponsesAPIStreamingIterator)
+    _assert_streamed_ids_carry_the_deployment(list(streamed), affinity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("affinity", [True, False], ids=["affinity-on", "affinity-off"])
+async def test_async_web_search_stream_answered_without_a_search_carries_the_deployment_ids(
+    affinity: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["azure"])])
+
+    streamed: Final = await BaseLLMHTTPHandler().async_response_api_handler(
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(_reasoning_answer_without_a_search)),
+        **_web_search_stream_kwargs(affinity, converted_by_the_client_hook=True),
+    )
+
+    assert isinstance(streamed, MockResponsesAPIStreamingIterator)
+    _assert_streamed_ids_carry_the_deployment([event async for event in streamed], affinity)
+
+
+class _DeploymentSuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.request_data: dict[str, object] | None = None
+        self.called = asyncio.Event()
+
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict[str, object], response: object, call_type: CallTypes | None
+    ) -> None:
+        self.request_data = request_data
+        self.called.set()
+
+
+@pytest.mark.asyncio
+async def test_web_search_stream_hands_the_request_to_post_success_hooks(monkeypatch: pytest.MonkeyPatch):
+    recorder: Final = _DeploymentSuccessRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["azure"]), recorder])
+
+    streamed: Final = await BaseLLMHTTPHandler().async_response_api_handler(
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(_reasoning_answer_without_a_search)),
+        **_web_search_stream_kwargs(affinity=True, converted_by_the_client_hook=True),
+    )
+    _ = [event async for event in streamed]
+    await asyncio.wait_for(recorder.called.wait(), timeout=5)
+
+    assert recorder.request_data is not None
+    assert recorder.request_data["tools"] == [{"type": "web_search"}]
+    assert recorder.request_data["include"] == ["reasoning.encrypted_content"]
+
+
+class _LookupLoop(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.runs = 0
+
+    async def async_should_run_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: dict[str, object],
+    ) -> tuple[bool, dict[str, object]]:
+        return True, {"tool_calls": [{"id": "call_lookup", "name": "lookup"}]}
+
+    async def async_run_agentic_loop(
+        self,
+        tools: dict,
+        model: str,
+        messages: list[dict],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: dict,
+        logging_obj: object,
+        stream: bool,
+        kwargs: dict,
+    ) -> object:
+        self.runs += 1
+        return response
+
+
+def _a_lookup_call(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": "gpt-4o",
+            "output": [
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_lookup",
+                    "name": "lookup",
+                    "arguments": "{}",
+                    "status": "completed",
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def test_response_api_handler_runs_a_hook_call_the_allowed_tools_choice_lists():
+    hook: Final = _LookupLoop()
+
+    response: Final = BaseLLMHTTPHandler().response_api_handler(
+        model="gpt-4o",
+        input="what time is it?",
+        responses_api_provider_config=AzureOpenAIResponsesAPIConfig(),
+        response_api_optional_request_params={
+            "tools": [
+                {"type": "function", "name": "get_time", "parameters": {"type": "object", "properties": {}}},
+                {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}},
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "function", "name": "lookup"}],
+            },
+        },
+        custom_llm_provider="azure",
+        litellm_params=GenericLiteLLMParams(
+            api_key="sk-test", api_base="https://example.openai.azure.com", api_version="2025-04-01-preview"
+        ),
+        logging_obj=Mock(litellm_call_id="call-1", dynamic_success_callbacks=[hook], model_call_details={}),
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_a_lookup_call))),
+    )
+
+    assert hook.runs == 1
+    assert isinstance(response, ResponsesAPIResponse)
+    assert len(response.output) == 1
+
+
+def test_response_api_handler_refuses_a_hook_call_the_allowed_tools_choice_excludes_with_a_400():
+    hook: Final = _LookupLoop()
+
+    with pytest.raises(litellm.BadRequestError) as refused:
+        BaseLLMHTTPHandler().response_api_handler(
+            model="gpt-4o",
+            input="what time is it?",
+            responses_api_provider_config=AzureOpenAIResponsesAPIConfig(),
+            response_api_optional_request_params={
+                "tools": [
+                    {"type": "function", "name": "get_time", "parameters": {"type": "object", "properties": {}}},
+                    {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}},
+                ],
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "get_time"}],
+                },
+            },
+            custom_llm_provider="azure",
+            litellm_params=GenericLiteLLMParams(
+                api_key="sk-test", api_base="https://example.openai.azure.com", api_version="2025-04-01-preview"
+            ),
+            logging_obj=Mock(litellm_call_id="call-1", dynamic_success_callbacks=[hook], model_call_details={}),
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_a_lookup_call))),
+        )
+
+    assert refused.value.status_code == 400
+    assert hook.runs == 0
 
 
 @pytest.mark.asyncio
@@ -1803,6 +2194,71 @@ async def test_anthropic_post_retry_reserializes_mutated_body():
     assert "MUTATED" in second_sent  # ... the mutated body
 
 
+_BOUND_THINKING_ERROR: Final = (
+    '{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: '
+    'Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prefix_mismatch_behavior", "expected_posts"),
+    (("error", 1), ("drop_block", 2)),
+)
+async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_errors(
+    prefix_mismatch_behavior: str, expected_posts: int
+) -> None:
+    """A caller that pinned ``prefix_mismatch_behavior: error`` asked for the 400,
+    so the handler must surface it instead of stripping the bound blocks and retrying."""
+    from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
+
+    handler = BaseLLMHTTPHandler()
+    thinking_block = {"type": "thinking", "thinking": "", "signature": "sig"}
+    request_body = {
+        "model": "claude-opus-5-5",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [thinking_block, {"type": "text", "text": "hello"}]},
+        ],
+        "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": prefix_mismatch_behavior}},
+    }
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    http_client = Mock()
+    http_client.post = AsyncMock(
+        side_effect=[
+            httpx.Response(400, request=request, text=_BOUND_THINKING_ERROR),
+            httpx.Response(200, request=request, json={"type": "message", "content": []}),
+        ]
+    )
+    logging_obj: Final = Mock(baseline_cache_context=None)
+    logging_obj.model_call_details = {}
+
+    async def _post() -> httpx.Response:
+        return await handler._async_post_anthropic_messages_with_http_error_retry(
+            async_httpx_client=http_client,
+            request_url="https://api.anthropic.com/v1/messages",
+            headers={},
+            signed_json_body=None,
+            request_body=request_body,
+            stream=False,
+            logging_obj=logging_obj,
+            provider_config=AnthropicMessagesConfig(),
+            litellm_params=GenericLiteLLMParams(),
+            api_key="k",
+            model="claude-opus-5-5",
+        )
+
+    if expected_posts == 1:
+        with pytest.raises(BaseLLMException) as raised:
+            await _post()
+        assert raised.value.status_code == 400
+        assert "bound to a different conversation" in raised.value.message
+        assert request_body["messages"][1]["content"][0] == thinking_block
+    else:
+        assert (await _post()).status_code == 200
+    assert http_client.post.await_count == expected_posts
+
+
 def test_base_responses_config_sign_request_is_noop_by_default():
     """Default responses sign_request must be a no-op: unchanged headers, no signed body.
 
@@ -2579,6 +3035,62 @@ def test_sync_retrieve_file_content_raises_on_http_error():
     assert exc_info.value.status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_handle_error_surfaces_provider_error_raised_while_aiohttp_streams_the_body(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+    from litellm.llms.vertex_ai.files.transformation import VertexAIFilesConfig
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    message: Final = "Batch input file line 3 is not valid JSON: Expecting value at column 1"
+
+    async def read_until_client_hangs_up(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read()
+        writer.close()
+
+    async def body_with_bad_third_row():
+        yield b'{"custom_id": "r1"}\n'
+        raise VertexAIError(status_code=400, message=message)
+
+    server: Final = await asyncio.start_server(read_until_client_hangs_up, "127.0.0.1", 0)
+    port: Final = server.sockets[0].getsockname()[1]
+    handler: Final = AsyncHTTPHandler()
+    try:
+        async with server:
+            with pytest.raises(httpx.HTTPError) as sent:
+                await handler.post(f"http://127.0.0.1:{port}/upload", content=body_with_bad_third_row())
+    finally:
+        await handler.close()
+
+    with pytest.raises(VertexAIError) as surfaced:
+        BaseLLMHTTPHandler()._handle_error(e=sent.value, provider_config=VertexAIFilesConfig())
+
+    assert surfaced.value.status_code == 400
+    assert surfaced.value.message == message
+
+
+def _runtime_error_caused_by(cause: Exception) -> RuntimeError:
+    try:
+        raise RuntimeError("upload bookkeeping failed") from cause
+    except RuntimeError as outer:
+        return outer
+
+
+def test_handle_error_reports_its_own_failure_when_it_is_not_a_transport_error():
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+    from litellm.llms.vertex_ai.files.transformation import VertexAIFilesConfig
+
+    outer: Final = _runtime_error_caused_by(VertexAIError(status_code=400, message="inner provider error"))
+
+    with pytest.raises(VertexAIError) as surfaced:
+        BaseLLMHTTPHandler()._handle_error(e=outer, provider_config=VertexAIFilesConfig())
+
+    assert surfaced.value.status_code == 500
+    assert "upload bookkeeping failed" in surfaced.value.message
+
+
 _FILE_CONTENT_WIF_ENV = {
     "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_llm_http_handler_seam",
     "ANTHROPIC_ORGANIZATION_ID": "org-llm-http-handler-seam",
@@ -3178,7 +3690,7 @@ async def test_async_anthropic_messages_handler_carries_deployment_vertex_locati
 
     from litellm.litellm_core_utils.litellm_logging import (
         Logging,
-        _resolve_vertex_location_for_cost,
+        resolve_vertex_location_for_cost,
     )
 
     monkeypatch.setenv("VERTEXAI_LOCATION", "us-east5")
@@ -3227,7 +3739,7 @@ async def test_async_anthropic_messages_handler_carries_deployment_vertex_locati
     global_deployment = await logging_obj_after_handler(GenericLiteLLMParams(vertex_location="global"))
     assert global_deployment.litellm_params["vertex_location"] == "global"
     assert (
-        _resolve_vertex_location_for_cost(
+        resolve_vertex_location_for_cost(
             custom_llm_provider="vertex_ai",
             litellm_params=global_deployment.litellm_params,
             optional_params=global_deployment.optional_params,
@@ -4139,6 +4651,54 @@ async def test_completion_streams_after_the_async_transform_request():
     assert "".join(chunk.choices[0].delta.content or "" for chunk in collected) == "async"
 
 
+class _IteratorRecordingConfig(_TransformRecordingConfig):
+    def __init__(self):
+        super().__init__(transform_async=False)
+        self.iterator_requests = []
+
+    def get_model_response_iterator(self, streaming_response, sync_stream, json_mode=False):
+        self.iterator_requests.append({"sync_stream": sync_stream, "json_mode": json_mode})
+        return super().get_model_response_iterator(streaming_response, sync_stream, json_mode)
+
+
+def _json_mode_stream(config, **transport):
+    return BaseLLMHTTPHandler().completion(
+        model="stub-model",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://llm.example/v1/chat",
+        custom_llm_provider="openai",
+        model_response=ModelResponse(),
+        encoding=None,
+        logging_obj=_streaming_logging_obj(),
+        optional_params={"json_mode": True},
+        timeout=10.0,
+        litellm_params={},
+        stream=True,
+        provider_config=config,
+        **transport,
+    )
+
+
+def _streamed_text(chunks):
+    return "".join(chunk.choices[0].delta.content or "" for chunk in chunks)
+
+
+async def test_json_mode_stream_reaches_the_iterator_of_a_config_without_a_request_hook_only_when_sync():
+    config = _IteratorRecordingConfig()
+    sync_client = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_sse_echoing_transformed_by)))
+    async_client = AsyncHTTPHandler()
+    async_client.client = httpx.AsyncClient(transport=httpx.MockTransport(_sse_echoing_transformed_by))
+
+    sync_chunks = list(_json_mode_stream(config, acompletion=False, client=sync_client))
+    async_chunks = [chunk async for chunk in await _json_mode_stream(config, acompletion=True, client=async_client)]
+
+    assert (_streamed_text(sync_chunks), _streamed_text(async_chunks)) == ("sync", "sync")
+    assert config.iterator_requests == [
+        {"sync_stream": True, "json_mode": True},
+        {"sync_stream": False, "json_mode": False},
+    ]
+
+
 class _ImageEditRecordingConfig(BaseImageEditConfig):
     def __init__(self):
         self.transform_calls = []
@@ -4803,6 +5363,16 @@ def _call_lookup_handler(name: str, is_async: bool, client: HTTPHandler | AsyncH
                 _is_async=is_async,
                 client=client,
             )
+        case "file_content":
+            return handler.retrieve_file_content(
+                file_content_request={"file_id": "file_missing"},
+                provider_config=MistralFilesConfig(),
+                litellm_params=files_params,
+                headers={},
+                logging_obj=Mock(),
+                _is_async=is_async,
+                client=client,
+            )
         case "vector_store_file_content":
             return handler.vector_store_file_content_handler(
                 vector_store_id="vs_missing",
@@ -4904,6 +5474,7 @@ async def _run_lookup_handler(name: str, is_async: bool, client: HTTPHandler | A
         "vector_store_file_retrieve",
         "vector_store_file_content",
         "file_retrieve",
+        "file_content",
         "file_list",
         "eval_list",
         "eval_get",
@@ -4916,12 +5487,482 @@ async def _run_lookup_handler(name: str, is_async: bool, client: HTTPHandler | A
 @pytest.mark.parametrize("is_async", (False, True))
 @pytest.mark.parametrize("status_code", (404, 503))
 async def test_lookup_handlers_raise_the_provider_error_status(name: str, is_async: bool, status_code: int) -> None:
-    sync_client, async_client = _clients_answering_with(
-        httpx.Response(status_code, json={"error": {"message": "No such object"}})
-    )
+    wire_body: Final = {"error": {"message": "No such object"}}
+    sync_client, async_client = _clients_answering_with(httpx.Response(status_code, json=wire_body))
 
     with pytest.raises(BaseLLMException) as error:
         await _run_lookup_handler(name, is_async, async_client if is_async else sync_client)
 
     assert error.value.status_code == status_code
     assert "No such object" in error.value.message
+    assert error.value.response.json() == wire_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", (404, 503))
+async def test_streamed_file_content_error_keeps_the_provider_reply(status_code: int) -> None:
+    wire_body: Final = {"error": {"message": "No such object"}}
+    _, async_client = _clients_answering_with(httpx.Response(status_code, json=wire_body))
+
+    with pytest.raises(BaseLLMException) as error:
+        await BaseLLMHTTPHandler().async_retrieve_file_content_streaming(
+            file_content_request={"file_id": "file_missing"},
+            provider_config=MistralFilesConfig(),
+            litellm_params={"api_base": "https://api.example.test", "api_key": "sk-test"},
+            headers={},
+            logging_obj=Mock(),
+            chunk_size=16,
+            client=async_client,
+        )
+
+    assert error.value.status_code == status_code
+    assert "No such object" in error.value.message
+    assert error.value.response.json() == wire_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize(
+    ("status_code", "content", "headers", "expected_bytes"),
+    (
+        (
+            416,
+            b"<Error><Code>InvalidRange</Code><ActualObjectSize>0</ActualObjectSize></Error>",
+            {},
+            0,
+        ),
+        (206, b"", {"Content-Range": "bytes 0-0/4321"}, 4321),
+    ),
+)
+async def test_retrieve_file_accepts_bedrock_successful_range_responses(
+    is_async: bool,
+    status_code: int,
+    content: bytes,
+    headers: dict[str, str],
+    expected_bytes: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "my-bucket")
+    file_id = "s3://my-bucket/litellm-batch-outputs/job-123/output.jsonl"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            status_code,
+            content=content,
+            headers=headers,
+            request=request,
+        )
+    )
+    params = {
+        "aws_access_key_id": "AKIAEXAMPLE",
+        "aws_secret_access_key": "secret",
+        "aws_region_name": "us-west-2",
+    }
+    handler = BaseLLMHTTPHandler()
+
+    if is_async:
+        client = AsyncHTTPHandler()
+        await client.close()
+        async_client = httpx.AsyncClient(transport=transport)
+        client.client = async_client
+        try:
+            result = await handler.async_retrieve_file(
+                file_id=file_id,
+                provider_config=BedrockFilesConfig(),
+                litellm_params=params,
+                headers={},
+                logging_obj=Mock(),
+                client=client,
+            )
+        finally:
+            await async_client.aclose()
+    else:
+        sync_client = httpx.Client(transport=transport)
+        client = HTTPHandler(client=sync_client)
+        try:
+            result = handler.retrieve_file(
+                file_id=file_id,
+                provider_config=BedrockFilesConfig(),
+                litellm_params=params,
+                headers={},
+                logging_obj=Mock(),
+                client=client,
+            )
+        finally:
+            sync_client.close()
+
+    assert result.bytes == expected_bytes
+    assert result.filename == "output.jsonl"
+    assert result.purpose == "batch_output"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True))
+async def test_retrieve_file_rejects_unverified_bedrock_range_error(
+    is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "my-bucket")
+    file_id = "s3://my-bucket/litellm-batch-outputs/job-123/output.jsonl"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            416,
+            content=b"<Error><Code>InvalidRange</Code></Error>",
+            request=request,
+        )
+    )
+    params = {
+        "aws_access_key_id": "AKIAEXAMPLE",
+        "aws_secret_access_key": "secret",
+        "aws_region_name": "us-west-2",
+    }
+    handler = BaseLLMHTTPHandler()
+
+    if is_async:
+        client = AsyncHTTPHandler()
+        await client.close()
+        async_client = httpx.AsyncClient(transport=transport)
+        client.client = async_client
+        try:
+            with pytest.raises(BaseLLMException, match="InvalidRange"):
+                await handler.async_retrieve_file(
+                    file_id=file_id,
+                    provider_config=BedrockFilesConfig(),
+                    litellm_params=params,
+                    headers={},
+                    logging_obj=Mock(),
+                    client=client,
+                )
+        finally:
+            await async_client.aclose()
+    else:
+        sync_client = httpx.Client(transport=transport)
+        client = HTTPHandler(client=sync_client)
+        try:
+            with pytest.raises(BaseLLMException, match="InvalidRange"):
+                handler.retrieve_file(
+                    file_id=file_id,
+                    provider_config=BedrockFilesConfig(),
+                    litellm_params=params,
+                    headers={},
+                    logging_obj=Mock(),
+                    client=client,
+                )
+        finally:
+            sync_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers_config")
+async def test_anthropic_messages_dropped_safeguards_send_neither_the_field_nor_its_beta() -> None:
+    received: Final[list[httpx.Request]] = []
+
+    def anthropic_answers(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        return httpx.Response(
+            status_code=200,
+            json={
+                "id": "msg_dropped_safeguards",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "hi"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 5, "output_tokens": 1},
+            },
+            request=request,
+        )
+
+    upstream: Final = AsyncHTTPHandler(transport=httpx.MockTransport(anthropic_answers))
+    try:
+        await litellm.anthropic.messages.acreate(
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            model="anthropic/claude-sonnet-4-6",
+            api_key="sk-ant-test",
+            safeguards=({"type": "dangerous_tool_use"},),
+            additional_drop_params=["safeguards"],
+            client=upstream,
+        )
+    finally:
+        await upstream.close()
+
+    assert len(received) == 1, received
+    sent: Final = received[0]
+    assert "safeguards" not in json.loads(sent.content)
+    assert "dangerous-tool-use-2026-09-03" not in sent.headers.get("anthropic-beta", ""), dict(sent.headers)
+
+
+_WIRE_REJECTION: Final = json.dumps(
+    {"error": {"message": "wire says no", "type": "invalid_request_error", "param": "model", "code": "nope"}},
+    separators=(",", ":"),
+).encode()
+_WIRE_RATE_LIMIT: Final = b'{"error":{"message":"slow down","type":"tokens","code":"rate_limit_exceeded"}}'
+_WIRE_GUARDRAIL_BLOCK: Final = json.dumps(
+    {
+        "error": {
+            "message": "Blocked by guardrail",
+            "type": "None",
+            "param": "None",
+            "code": "400",
+            "provider_specific_fields": {"guardrail_name": "block-secret-project"},
+        }
+    },
+    separators=(",", ":"),
+).encode()
+_WIRE_SECRET: Final = "sk-wire-secret-value"
+
+
+class _UnreadWireBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, content: bytes) -> None:
+        self._content = content
+
+    def __iter__(self):
+        yield self._content
+
+    async def __aiter__(self):
+        yield self._content
+
+
+def _replying(status_code: int, content: bytes, headers: Mapping[str, str] | None = None) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda _request: httpx.Response(status_code, content=content, headers=headers))
+
+
+def _replying_unread(status_code: int, content: bytes) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda _request: httpx.Response(status_code, stream=_UnreadWireBody(content)))
+
+
+def _sync_client(transport: httpx.MockTransport) -> HTTPHandler:
+    handler: Final = HTTPHandler()
+    handler.client = httpx.Client(transport=transport)
+    return handler
+
+
+def _async_client(transport: httpx.MockTransport) -> AsyncHTTPHandler:
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient(transport=transport)
+    return handler
+
+
+_RESPONSES_REJECTIONS: Final = (
+    ("openai/gpt-5.6", _WIRE_REJECTION),
+    ("litellm_proxy/gpt-5.6", _WIRE_REJECTION),
+    ("litellm_proxy/gpt-5.6", _WIRE_GUARDRAIL_BLOCK),
+)
+
+
+@pytest.mark.parametrize(("model", "wire_body"), _RESPONSES_REJECTIONS)
+def test_responses_error_exposes_the_provider_reply(model: str, wire_body: bytes):
+    with pytest.raises(litellm.BadRequestError) as caught:
+        litellm.responses(
+            model=model,
+            input="hi",
+            api_key=_WIRE_SECRET,
+            api_base="https://provider.example/v1",
+            client=_sync_client(_replying(400, wire_body)),
+        )
+
+    assert caught.value.response.status_code == 400
+    assert caught.value.response.text == wire_body.decode()
+    assert caught.value.response.json() == json.loads(wire_body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "wire_body"), _RESPONSES_REJECTIONS)
+async def test_aresponses_error_exposes_the_provider_reply(model: str, wire_body: bytes):
+    with pytest.raises(litellm.BadRequestError) as caught:
+        await litellm.aresponses(
+            model=model,
+            input="hi",
+            api_key=_WIRE_SECRET,
+            api_base="https://provider.example/v1",
+            client=_async_client(_replying(400, wire_body)),
+        )
+
+    assert caught.value.response.status_code == 400
+    assert caught.value.response.text == wire_body.decode()
+    assert caught.value.response.json() == json.loads(wire_body)
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-5.6", "litellm_proxy/gpt-5.6"])
+def test_streaming_responses_error_is_mapped_and_exposes_the_unread_provider_reply(model: str):
+    with pytest.raises(litellm.BadRequestError) as caught:
+        litellm.responses(
+            model=model,
+            input="hi",
+            stream=True,
+            api_key=_WIRE_SECRET,
+            api_base="https://provider.example/v1",
+            client=_sync_client(_replying_unread(400, _WIRE_REJECTION)),
+        )
+
+    assert caught.value.status_code == 400
+    assert caught.value.response.json() == json.loads(_WIRE_REJECTION)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["openai/gpt-5.6", "litellm_proxy/gpt-5.6"])
+async def test_async_streaming_responses_error_is_mapped_and_exposes_the_unread_provider_reply(model: str):
+    with pytest.raises(litellm.BadRequestError) as caught:
+        await litellm.aresponses(
+            model=model,
+            input="hi",
+            stream=True,
+            api_key=_WIRE_SECRET,
+            api_base="https://provider.example/v1",
+            client=_async_client(_replying_unread(400, _WIRE_REJECTION)),
+        )
+
+    assert caught.value.status_code == 400
+    assert caught.value.response.json() == json.loads(_WIRE_REJECTION)
+
+
+def test_shared_handler_chat_error_exposes_the_provider_reply():
+    with pytest.raises(litellm.RateLimitError) as caught:
+        litellm.completion(
+            model="groq/llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key=_WIRE_SECRET,
+            client=_sync_client(_replying(429, _WIRE_RATE_LIMIT)),
+            max_retries=0,
+        )
+
+    assert caught.value.response.status_code == 429
+    assert caught.value.response.json() == json.loads(_WIRE_RATE_LIMIT)
+
+
+@pytest.mark.asyncio
+async def test_shared_handler_async_chat_error_exposes_the_provider_reply():
+    with pytest.raises(litellm.RateLimitError) as caught:
+        await litellm.acompletion(
+            model="groq/llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key=_WIRE_SECRET,
+            client=_async_client(_replying(429, _WIRE_RATE_LIMIT)),
+            max_retries=0,
+        )
+
+    assert caught.value.response.status_code == 429
+    assert caught.value.response.json() == json.loads(_WIRE_RATE_LIMIT)
+
+
+def test_shared_handler_streaming_chat_error_exposes_the_unread_provider_reply():
+    with pytest.raises(litellm.BadRequestError) as caught:
+        litellm.completion(
+            model="groq/llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key=_WIRE_SECRET,
+            client=_sync_client(_replying_unread(400, _WIRE_REJECTION)),
+            max_retries=0,
+        )
+
+    assert caught.value.response.json() == json.loads(_WIRE_REJECTION)
+
+
+def test_provider_reply_on_an_error_never_carries_the_outbound_credentials():
+    with pytest.raises(litellm.BadRequestError) as caught:
+        litellm.responses(
+            model="openai/gpt-5.6",
+            input="hi",
+            api_key=_WIRE_SECRET,
+            api_base="https://provider.example/v1",
+            client=_sync_client(_replying(400, _WIRE_REJECTION)),
+        )
+
+    reply: Final = caught.value.response
+    assert reply.json() == json.loads(_WIRE_REJECTION)
+    assert "authorization" not in reply.request.headers
+    assert _WIRE_SECRET not in repr(reply.request.headers.raw)
+    assert _WIRE_SECRET not in str(reply.request.url)
+    assert reply.request.content == b""
+
+
+def test_provider_reply_decodes_with_the_charset_the_provider_declared():
+    wire_text: Final = '{"error":{"message":"caf\u00e9 ferm\u00e9"}}'
+
+    with pytest.raises(litellm.BadRequestError) as caught:
+        litellm.responses(
+            model="openai/gpt-5.6",
+            input="hi",
+            api_key=_WIRE_SECRET,
+            api_base="https://provider.example/v1",
+            client=_sync_client(
+                _replying(400, wire_text.encode("latin-1"), {"content-type": "application/json; charset=latin-1"})
+            ),
+        )
+
+    assert caught.value.response.text == wire_text
+
+
+def _rejected_call(wire_body: bytes = _WIRE_REJECTION) -> httpx.HTTPStatusError:
+    request: Final = httpx.Request(
+        "POST", "https://provider.example/v1/chat", headers={"authorization": f"Bearer {_WIRE_SECRET}"}
+    )
+    return httpx.HTTPStatusError(
+        "rejected", request=request, response=httpx.Response(400, content=wire_body, request=request)
+    )
+
+
+def test_handle_error_without_a_provider_config_keeps_the_provider_reply():
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._handle_error(e=_rejected_call(), provider_config=None)
+
+    assert caught.value.response.json() == json.loads(_WIRE_REJECTION)
+    assert "authorization" not in caught.value.response.request.headers
+
+
+def test_handle_error_keeps_the_provider_reply_when_the_config_raises_its_error():
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._handle_error(e=_rejected_call(), provider_config=OpenAIResponsesAPIConfig())
+
+    assert caught.value.response.json() == json.loads(_WIRE_REJECTION)
+
+
+def test_handle_error_fills_only_a_response_the_provider_config_left_empty():
+    populated: Final = httpx.Response(
+        418, content=b"from the config", request=httpx.Request("POST", "https://provider.example/v1/chat")
+    )
+
+    class _ConfigWithItsOwnResponse:
+        def __init__(self, response: httpx.Response | None) -> None:
+            self._response = response
+
+        def get_error_class(self, error_message: str, status_code: int, headers: object) -> BaseLLMException:
+            return BaseLLMException(status_code=status_code, message=error_message, response=self._response)
+
+    with pytest.raises(BaseLLMException) as left_empty:
+        BaseLLMHTTPHandler()._handle_error(e=_rejected_call(), provider_config=_ConfigWithItsOwnResponse(None))
+    with pytest.raises(BaseLLMException) as already_populated:
+        BaseLLMHTTPHandler()._handle_error(e=_rejected_call(), provider_config=_ConfigWithItsOwnResponse(populated))
+
+    assert left_empty.value.response.json() == json.loads(_WIRE_REJECTION)
+    assert already_populated.value.response is populated
+
+
+def test_handle_error_attaches_only_a_provider_reply_that_has_a_body():
+    with pytest.raises(BaseLLMException) as with_body:
+        BaseLLMHTTPHandler()._handle_error(e=_rejected_call(), provider_config=None)
+    with pytest.raises(BaseLLMException) as without_body:
+        BaseLLMHTTPHandler()._handle_error(e=_rejected_call(wire_body=b""), provider_config=None)
+
+    assert with_body.value.response.json() == json.loads(_WIRE_REJECTION)
+    assert without_body.value.status_code == 400
+    assert without_body.value.response.text == ""
+    assert without_body.value.response.request.url == "https://docs.litellm.ai/docs"
+
+
+def test_handle_error_keeps_the_status_a_provider_config_remapped():
+    wire_body: Final = b'{"base_resp":{"status_code":1000,"status_msg":"record not found"}}'
+    request: Final = httpx.Request("GET", "https://provider.example/v1/query/video_generation")
+    rejected: Final = httpx.HTTPStatusError(
+        "rejected", request=request, response=httpx.Response(500, content=wire_body, request=request)
+    )
+
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._handle_error(e=rejected, provider_config=MinimaxVideoConfig())
+
+    assert caught.value.status_code == 400
+    assert caught.value.response.status_code == 400
+    assert caught.value.response.content == wire_body

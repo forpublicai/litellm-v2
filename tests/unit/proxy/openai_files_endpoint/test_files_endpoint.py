@@ -615,8 +615,9 @@ BATCH_JSONL_LINE = (
 )
 
 
-def _router_with_executed_batch_model() -> Router:
+def _router_with_executed_batch_model(default_litellm_params: dict[str, object] | None = None) -> Router:
     return Router(
+        default_litellm_params=default_litellm_params,
         model_list=[
             {
                 "model_name": "my-vllm",
@@ -631,6 +632,16 @@ def _router_with_executed_batch_model() -> Router:
                 "model_name": "gemini-2.0-flash",
                 "litellm_params": {"model": "gemini/gemini-2.0-flash"},
                 "model_info": {"id": "gemini-2.0-flash-id"},
+            },
+            {
+                "model_name": "vertex-batch-drop",
+                "litellm_params": {"model": "vertex_ai/gemini-2.5-flash", "drop_params": True},
+                "model_info": {"id": "vertex-batch-drop-id"},
+            },
+            {
+                "model_name": "vertex-batch-keep",
+                "litellm_params": {"model": "vertex_ai/gemini-2.5-flash", "drop_params": False},
+                "model_info": {"id": "vertex-batch-keep-id"},
             },
         ]
     )
@@ -847,6 +858,101 @@ def test_batch_upload_for_a_provider_model_still_goes_to_the_provider(batch_uplo
     stored.assert_not_awaited()
     provider_upload.assert_awaited_once()
     assert provider_upload.call_args.kwargs["custom_llm_provider"] == "gemini"
+
+
+@pytest.mark.parametrize(
+    "model, expected_drop_params",
+    [("vertex-batch-drop", True), ("vertex-batch-keep", False)],
+)
+def test_batch_upload_for_a_provider_model_carries_the_deployment_drop_params(
+    batch_upload_seams, model: str, expected_drop_params: bool
+):
+    _, provider_upload, _ = batch_upload_seams
+
+    response = _upload_batch_file({"x-litellm-model": model}, {})
+
+    assert response.status_code == 200, response.text
+    assert provider_upload.call_args.kwargs["drop_params"] is expected_drop_params
+
+
+def test_batch_upload_for_a_provider_model_without_deployment_drop_params_sends_no_drop_params(batch_upload_seams):
+    _, provider_upload, _ = batch_upload_seams
+
+    response = _upload_batch_file({"x-litellm-model": "gemini-2.0-flash"}, {})
+
+    assert response.status_code == 200, response.text
+    assert "drop_params" not in provider_upload.call_args.kwargs
+
+
+@pytest.mark.parametrize("model", ["vertex-batch-keep", "gemini-2.0-flash"])
+def test_batch_upload_carries_the_router_default_drop_params_over_the_deployment(
+    batch_upload_seams, monkeypatch, model: str
+):
+    _, provider_upload, _ = batch_upload_seams
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router", _router_with_executed_batch_model({"drop_params": True})
+    )
+
+    response = _upload_batch_file({"x-litellm-model": model}, {})
+
+    assert response.status_code == 200, response.text
+    assert provider_upload.call_args.kwargs["drop_params"] is True
+
+
+@pytest.mark.parametrize(
+    ("router_default", "expected"),
+    [({"drop_params": True}, {"drop_params": True}), ({"drop_params": False}, {"drop_params": False}), (None, {})],
+    ids=["router-drops", "router-keeps", "router-unset"],
+)
+def test_batch_upload_without_a_model_carries_the_router_default_drop_params(
+    batch_upload_seams, monkeypatch, router_default: dict[str, object] | None, expected: dict[str, object]
+):
+    _, provider_upload, _ = batch_upload_seams
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _router_with_executed_batch_model(router_default))
+
+    response = client.post(
+        "/vertex_ai/v1/files",
+        files={"file": ("batch.jsonl", BATCH_JSONL_LINE, "application/jsonl")},
+        data={"purpose": "batch"},
+        headers={"Authorization": "Bearer test-key"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert provider_upload.call_args.kwargs["custom_llm_provider"] == "vertex_ai"
+    assert {key: value for key, value in provider_upload.call_args.kwargs.items() if key == "drop_params"} == expected
+
+
+def test_batch_upload_without_a_model_gives_a_null_files_settings_drop_params_the_router_default(
+    batch_upload_seams, monkeypatch
+):
+    _, provider_upload, _ = batch_upload_seams
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router", _router_with_executed_batch_model({"drop_params": True})
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.openai_files_endpoints.files_endpoints.files_config",
+        [{"custom_llm_provider": "openai", "api_key": "sk-test", "drop_params": None}],
+    )
+
+    response = client.post(
+        "/openai/v1/files",
+        files={"file": ("batch.jsonl", BATCH_JSONL_LINE, "application/jsonl")},
+        data={"purpose": "batch"},
+        headers={"Authorization": "Bearer test-key"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert provider_upload.call_args.kwargs["custom_llm_provider"] == "openai"
+    assert provider_upload.call_args.kwargs["drop_params"] is True
+
+
+def test_batch_upload_keeps_the_callers_drop_params_over_the_deployment(batch_upload_seams):
+    _, provider_upload, _ = batch_upload_seams
+
+    response = _upload_batch_file({"x-litellm-model": "vertex-batch-keep", "user-agent": "claude-cli/2.1.0"}, {})
+
+    assert response.status_code == 200, response.text
+    assert provider_upload.call_args.kwargs["drop_params"] is True
 
 
 @pytest.mark.skip(reason="mock respx fails on ci/cd - unclear why")
@@ -2143,6 +2249,54 @@ def test_get_file_content_streams_openai_direct_path(
     assert captured_kwargs["stream"] is True
     proxy_logging_obj.update_request_status.assert_awaited_once()
     proxy_logging_obj.post_call_failure_hook.assert_not_called()
+
+
+@respx.mock
+def test_get_file_content_forwards_upstream_download_headers(monkeypatch, llm_router: Router):
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    body: Final = b'{"prompt": "Hello", "completion": "Hi"}'
+    upstream_filename: Final = "mydata.jsonl"
+    upstream_request_id: Final = "req_upstream_123"
+    upstream_route: Final = respx.get("https://api.openai.com/v1/files/file-abc123/content").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            content=body,
+            headers={
+                "content-type": "application/octet-stream",
+                "content-length": str(len(body)),
+                "content-disposition": f'attachment; filename="{upstream_filename}"',
+                "x-request-id": upstream_request_id,
+            },
+        )
+    )
+
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        api_key="test-key",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        user_id="test-user",
+    )
+    try:
+        response: Final = client.get(
+            "/v1/files/file-abc123/content",
+            headers={"Authorization": "Bearer test-key"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 200, response.text
+    assert upstream_route.call_count == 1
+    assert response.content == body
+    assert response.headers["content-type"].startswith("application/octet-stream")
+    assert int(response.headers["content-length"]) == len(response.content)
+    assert upstream_filename in response.headers["content-disposition"]
+    assert response.headers["x-request-id"] == upstream_request_id
 
 
 def test_get_file_content_routed_provider_skips_streaming_when_resolved_provider_is_not_supported(

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.integrations.otel.model.metadata import RequestContext, RequestIdentity
+from litellm.integrations.otel.model.metadata import RequestContext, RequestIdentity, allowlisted_metadata
 from litellm.integrations.otel.model.semconv import (
     GenAIOperation,
     GenAIOutputType,
@@ -31,6 +31,7 @@ from litellm.integrations.otel.model.utils import (
     as_str_tuple,
 )
 from litellm.integrations.otel.routing import RoutingAttributeValue, routing_decision_attributes
+from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
 
 # ``RequestIdentity`` and the request-metadata translation now live in
 # :mod:`metadata`; re-exported here so existing ``model.payloads`` imports keep
@@ -60,6 +61,8 @@ if TYPE_CHECKING:
         StandardLoggingGuardrailInformation,
         StandardLoggingPayload,
     )
+
+_EMPTY_METADATA: Final[Mapping[str, str]] = MappingProxyType({})
 
 
 # --- typed sub-structures ---------------------------------------------------- #
@@ -223,6 +226,7 @@ class SpanError:
     code: str | None = None
     stack_trace: str | None = None
     llm_provider: str | None = None
+    provider_specific_fields: str | None = None
 
 
 @dataclass(frozen=True)
@@ -437,6 +441,7 @@ class LLMCallSpanData:
     trace: TraceControls = field(default_factory=TraceControls)
     session_id: str | None = None
     embedding_output: EmbeddingOutput | None = None
+    promoted_metadata: Mapping[str, str] = field(default_factory=lambda: _EMPTY_METADATA)
     routing_attributes: Mapping[str, RoutingAttributeValue] = field(default_factory=lambda: MappingProxyType({}))
 
     @classmethod
@@ -449,6 +454,8 @@ class LLMCallSpanData:
         request_purpose: str | None = None,
         trace: TraceControls | None = None,
         session_id: str | None = None,
+        *,
+        metadata_keys: tuple[str, ...] = (),
     ) -> LLMCallSpanData:
         params: Final = cast(Mapping[str, object], payload.get("model_parameters") or {})
         # The single parse of the request's metadata — the request-vs-provider
@@ -482,11 +489,12 @@ class LLMCallSpanData:
             request_params=LLMRequestParams.from_model_parameters(params),
             usage=LLMUsage.from_standard_logging_payload(payload),
             finish_reasons=finish_reasons,
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             response_cost=as_float(payload.get("response_cost")),
             cost=LLMCost.from_breakdown(cast("Mapping[str, object] | None", payload.get("cost_breakdown"))),
             server=ServerInfo.from_api_base(context.api_base),
             identity=context.identity,
+            promoted_metadata=allowlisted_metadata(context.identity.metadata, metadata_keys),
             is_streaming=as_bool(payload.get("stream")),
             tools=_extract_tools(params),
             messages_in=_dicts(payload.get("messages")) if capture_content else (),
@@ -578,7 +586,7 @@ class MCPToolCallSpanData:
             result_json=(
                 _json_or_none(meta.get("result")) if capture_content and meta.get("result") is not None else None
             ),
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             response_cost=as_float(payload.get("response_cost")),
             identity=RequestContext.from_standard_logging_payload(payload).identity,
         )
@@ -627,7 +635,7 @@ class MCPListToolsSpanData:
         return cls(
             method=MCPMethod.TOOLS_LIST.value,
             session_id=None,
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             identity=RequestContext.from_standard_logging_payload(payload).identity,
         )
 
@@ -953,17 +961,27 @@ def _responses_finish_reason(response: Mapping[str, object], has_tool_calls: boo
     return "content_filter" if reason == "content_filter" else "length"
 
 
-def _parse_error(payload: StandardLoggingPayload) -> SpanError | None:
+def _parse_error(payload: StandardLoggingPayload, *, capture_content: bool = False) -> SpanError | None:
     """A ``SpanError`` for a failed request, or ``None`` on success."""
     if payload.get("status") != "failure":
         return None
     info: Final = cast(Mapping[str, object], payload.get("error_information") or {})
+    provider_fields: Final = info.get("provider_specific_fields")
+    serialized_provider_fields: Final = (
+        json.dumps(
+            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
+            default=str,
+        )
+        if provider_fields
+        else None
+    )
     return SpanError(
         error_type=as_str(info.get("error_class")) or as_str(info.get("error_code")),
         message=as_str(info.get("error_message")) or as_str(payload.get("error_str")),
         code=as_str(info.get("error_code")),
         stack_trace=as_str(info.get("traceback")),
         llm_provider=as_str(info.get("llm_provider")),
+        provider_specific_fields=serialized_provider_fields,
     )
 
 
