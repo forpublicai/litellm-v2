@@ -130,7 +130,7 @@ async def test_ui_view_spend_logs_caps_request_ids_at_10000(monkeypatch: pytest.
 
     start_date: Final = (today - datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
     end_date: Final = today.strftime("%Y-%m-%d %H:%M:%S")
-    many_ids: Final = ",".join(f"req-{i}" for i in range(10005))
+    many_ids: Final = ",".join(["a"] * 9999 + ["keep", "drop1", "drop2", "drop3", "drop4", "drop5"])
     client: Final = TestClient(ps.app)
 
     ps.app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -150,5 +150,8 @@ async def test_ui_view_spend_logs_caps_request_ids_at_10000(monkeypatch: pytest.
         first_id_list: Final = any_params[0]
         assert isinstance(first_id_list, list)
         assert len(first_id_list) == 10000
+        assert first_id_list[0] == "a"
+        assert first_id_list[-1] == "keep"
+        assert "drop1" not in first_id_list
     finally:
         ps.app.dependency_overrides.pop(ps.user_api_key_auth, None)

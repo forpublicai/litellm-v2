@@ -206,28 +206,16 @@ def _patch_streaming_accumulation(content: str) -> str:
     helper_anchor: Final = 'self.response_uptil_now += content if isinstance(content, str) else ""'
     helper_replacement: Final = "self.response_uptil_now += _publicai_extract_delta_text(content)"
 
-    if inline_replacement in content or helper_replacement in content:
-        return content
-    if inline_anchor in content:
-        return _replace_exact(
-            content,
-            old=inline_anchor,
-            new=inline_replacement,
-            label="streaming_handler.py inline response_uptil_now accumulation",
-            expected_count=None,
+    has_inline: Final = inline_anchor in content or inline_replacement in content
+    has_helper: Final = helper_anchor in content or helper_replacement in content
+    if not has_inline and not has_helper:
+        raise CustomizationError(
+            "Anchor not found for streaming_handler.py response_uptil_now accumulation "
+            "(checked both inline choice.delta and _accumulate_streamed_delta shapes)"
         )
-    if helper_anchor in content:
-        return _replace_exact(
-            content,
-            old=helper_anchor,
-            new=helper_replacement,
-            label="streaming_handler.py _accumulate_streamed_delta accumulation",
-            expected_count=1,
-        )
-    raise CustomizationError(
-        "Anchor not found for streaming_handler.py response_uptil_now accumulation "
-        "(checked both inline choice.delta and _accumulate_streamed_delta shapes)"
-    )
+
+    after_inline: Final = content.replace(inline_anchor, inline_replacement)
+    return after_inline.replace(helper_anchor, helper_replacement)
 
 
 def apply_slack_alerting_fix(repo_root: Path) -> None:
@@ -277,15 +265,19 @@ def apply_slack_alerting_fix(repo_root: Path) -> None:
     _write_validated_python(utils_target, utils_patched)
 
 
+def _copy_validated_python(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    _write_validated_python(dst, dst.read_text(encoding="utf-8"))
+
+
 def install_publicai_tests(repo_root: Path) -> None:
     if not TESTS_DIR.is_dir():
         raise CustomizationError(f"Missing Public AI test directory: {TESTS_DIR}")
     dst_dir: Final = repo_root / "tests/unit/publicai"
     dst_dir.mkdir(parents=True, exist_ok=True)
     for test_file in sorted(TESTS_DIR.glob("test_*.py")):
-        dst_file: Final = dst_dir / test_file.name
-        shutil.copy2(test_file, dst_file)
-        _write_validated_python(dst_file, dst_file.read_text(encoding="utf-8"))
+        _copy_validated_python(test_file, dst_dir / test_file.name)
 
 
 def apply_all(repo_root: Path) -> None:
@@ -293,6 +285,10 @@ def apply_all(repo_root: Path) -> None:
     apply_mistral_fix(repo_root)
     apply_slack_alerting_fix(repo_root)
     install_publicai_tests(repo_root)
+
+
+class _CliArgs(argparse.Namespace):
+    repo_root: Path = Path.cwd()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -305,7 +301,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=Path.cwd(),
         help="Path to the LiteLLM repository root (defaults to current working directory).",
     )
-    args: Final = parser.parse_args(argv)
+    args: Final = parser.parse_args(argv, namespace=_CliArgs())
     repo_root: Final = args.repo_root.resolve()
     apply_all(repo_root)
     sys.stdout.write(f"Applied Public AI customizations cleanly to {repo_root}\n")

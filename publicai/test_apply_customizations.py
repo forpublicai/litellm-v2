@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import importlib.util
+import ast
 import tempfile
 import unittest
 from pathlib import Path
@@ -152,6 +152,81 @@ class TestApplyCustomizations(unittest.TestCase):
                 second_pass_streaming,
             )
 
+    def test_apply_all_supports_both_streaming_shapes_simultaneously(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root: Final = Path(tmpdir)
+            _seed_minimal_upstream_tree(root, streaming_shape="inline")
+            streaming_path: Final = root / "litellm/litellm_core_utils/streaming_handler.py"
+            streaming_path.write_text(
+                streaming_path.read_text(encoding="utf-8")
+                + "\n    def _accumulate_streamed_delta(self, delta: object) -> None:\n"
+                + '        content = delta.get("content")\n'
+                + '        self.response_uptil_now += content if isinstance(content, str) else ""\n',
+                encoding="utf-8",
+            )
+            apply_all(root)
+            first_pass: Final = streaming_path.read_text(encoding="utf-8")
+            self.assertNotIn('self.response_uptil_now += choice.delta.get("content", "") or ""', first_pass)
+            self.assertNotIn('self.response_uptil_now += content if isinstance(content, str) else ""', first_pass)
+            self.assertIn(
+                'self.response_uptil_now += _publicai_extract_delta_text(choice.delta.get("content", "") or "")',
+                first_pass,
+            )
+            self.assertIn("self.response_uptil_now += _publicai_extract_delta_text(content)", first_pass)
+            apply_all(root)
+            self.assertEqual(first_pass, streaming_path.read_text(encoding="utf-8"))
+
+    def test_apply_mistral_fix_completes_partially_patched_streaming_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root: Final = Path(tmpdir)
+            _seed_minimal_upstream_tree(root, streaming_shape="inline")
+            apply_mistral_fix(root)
+            streaming_path: Final = root / "litellm/litellm_core_utils/streaming_handler.py"
+            streaming_path.write_text(
+                streaming_path.read_text(encoding="utf-8")
+                + "\n    def _accumulate_streamed_delta(self, delta: object) -> None:\n"
+                + '        content = delta.get("content")\n'
+                + '        self.response_uptil_now += content if isinstance(content, str) else ""\n',
+                encoding="utf-8",
+            )
+            apply_mistral_fix(root)
+            patched_helper: Final = streaming_path.read_text(encoding="utf-8")
+            self.assertNotIn('self.response_uptil_now += content if isinstance(content, str) else ""', patched_helper)
+            self.assertIn("self.response_uptil_now += _publicai_extract_delta_text(content)", patched_helper)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root2: Final = Path(tmpdir)
+            _seed_minimal_upstream_tree(root2, streaming_shape="helper")
+            apply_mistral_fix(root2)
+            streaming_path2: Final = root2 / "litellm/litellm_core_utils/streaming_handler.py"
+            streaming_path2.write_text(
+                streaming_path2.read_text(encoding="utf-8")
+                + "\n    def step(self, choice):\n"
+                + '        self.response_uptil_now += choice.delta.get("content", "") or ""\n',
+                encoding="utf-8",
+            )
+            apply_mistral_fix(root2)
+            patched_inline: Final = streaming_path2.read_text(encoding="utf-8")
+            self.assertNotIn('self.response_uptil_now += choice.delta.get("content", "") or ""', patched_inline)
+            self.assertIn(
+                'self.response_uptil_now += _publicai_extract_delta_text(choice.delta.get("content", "") or "")',
+                patched_inline,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root3: Final = Path(tmpdir)
+            _seed_minimal_upstream_tree(root3, streaming_shape="inline")
+            streaming_path3: Final = root3 / "litellm/litellm_core_utils/streaming_handler.py"
+            streaming_path3.write_text(
+                streaming_path3.read_text(encoding="utf-8").replace(
+                    'self.response_uptil_now += choice.delta.get("content", "") or ""',
+                    "self.response_uptil_now = ''",
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(CustomizationError):
+                apply_mistral_fix(root3)
+
     def test_missing_anchor_fails_loudly_across_all_customizations(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             mistral_root: Final = Path(tmpdir)
@@ -199,12 +274,21 @@ class TestApplyCustomizations(unittest.TestCase):
             _seed_minimal_upstream_tree(root, streaming_shape="helper")
             apply_all(root)
             patched_path: Final = root / "litellm/litellm_core_utils/streaming_handler.py"
-            spec: Final = importlib.util.spec_from_file_location("_publicai_test_streaming_handler", patched_path)
-            assert spec is not None and spec.loader is not None
-            module: Final = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            is_non_empty: Final = module._publicai_is_non_empty_chunk_content
-            extract_text: Final = module._publicai_extract_delta_text
+            source: Final = patched_path.read_text(encoding="utf-8")
+            tree: Final = ast.parse(source, filename=str(patched_path))
+            helper_defs: Final[list[ast.stmt]] = [
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef)
+                and node.name in ("_publicai_is_non_empty_chunk_content", "_publicai_extract_delta_text")
+            ]
+            self.assertEqual(len(helper_defs), 2)
+            namespace: Final[dict[str, object]] = {}
+            exec(compile(ast.Module(body=helper_defs, type_ignores=[]), str(patched_path), "exec"), namespace)
+            is_non_empty: Final = namespace["_publicai_is_non_empty_chunk_content"]
+            extract_text: Final = namespace["_publicai_extract_delta_text"]
+            assert callable(is_non_empty)
+            assert callable(extract_text)
 
             self.assertTrue(is_non_empty("hello"))
             self.assertFalse(is_non_empty(""))

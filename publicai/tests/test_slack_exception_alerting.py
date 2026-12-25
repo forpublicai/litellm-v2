@@ -63,6 +63,7 @@ async def _run_failure_hook_alert(
         ProxyException(message="content blocked", type="invalid_request_error", param=None, code=400),
         ProxyException(message="forbidden access", type="permission_denied_error", param=None, code=403),
         ProxyException(message="rate limit reached", type="rate_limit_error", param=None, code=429),
+        ProxyException(message="non-numeric proxy error", type="custom_error", param=None, code="non_numeric"),
         ModelAccessDeniedProxyException(
             message="The requested model 'x' is not available for this API key, or the model name is invalid.",
             internal_message="Key not allowed to access model",
