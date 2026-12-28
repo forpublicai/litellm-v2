@@ -118,7 +118,7 @@ jobs:
           TREE_SHA=$(git write-tree)
           RELEASE_COMMIT=$(git commit-tree "$TREE_SHA" -p "$BASE_SHA" \
             -m "release: Public AI ${RELEASE_TAG} (upstream ${UPSTREAM_TAG} @ ${UPSTREAM_SHA})" \
-            -m "Applied Public AI customizations from ${BASE_SHA}: multiple-request-ids, mistral-fix, fix-llm-exceptions-slack-alerting.")
+            -m "Applied Public AI customizations from ${BASE_SHA}: multiple-request-ids, mistral-fix, fix-llm-exceptions-slack-alerting, fix-non-int-status-code.")
 
           git checkout -B "$RELEASE_BRANCH" "$RELEASE_COMMIT"
           if [ -n "$(git diff --name-status "$BASE_SHA" "$RELEASE_COMMIT" -- .github/workflows)" ] || \
