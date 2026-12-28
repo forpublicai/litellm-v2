@@ -10,7 +10,7 @@ This test validates:
 
 import json
 import os
-from typing import Dict, List
+from typing import Dict, Final, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -45,8 +45,8 @@ class TestAnthropicBetaHeadersFiltering:
             self.config = json.load(f)
 
     def get_all_beta_headers(self) -> List[str]:
-        """Get all beta headers from the anthropic provider config."""
-        return list(self.config.get("anthropic", {}).keys())
+        """Get every beta header any provider column names."""
+        return sorted(set().union(*(column for column in self.config.values() if isinstance(column, dict))))
 
     def get_supported_headers(self, provider: str) -> List[str]:
         """Get headers with non-null values for a provider."""
@@ -458,6 +458,20 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == ["dangerous-tool-use-2026-09-03"]
 
+    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai"])
+    def test_inline_tools_forwarded(self, provider: str) -> None:
+        """inline-tools-2026-09-15 lets a `tool_addition` system message carry a new tool mid-conversation.
+        Anthropic documents it for the Claude API
+        (https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, fetched 2026-10-07),
+        and a live Vertex rawPredict call on claude-opus-5-5 honored it on 2026-10-07 while answering 400 on the
+        `tool_addition` block without it."""
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["inline-tools-2026-09-15"],
+            provider=provider,
+        )
+
+        assert filtered == ["inline-tools-2026-09-15"]
+
     def test_null_value_headers_filtered(self):
         """Test that headers with null values are always filtered out."""
         for provider in [
@@ -544,3 +558,14 @@ class TestAnthropicBetaHeadersFiltering:
         headers = {"anthropic-version": "2023-06-01"}
 
         assert update_headers_with_filtered_beta(headers, "bedrock_mantle") == {"anthropic-version": "2023-06-01"}
+
+    @pytest.mark.parametrize("provider", ["bedrock", "bedrock_mantle", "databricks"])
+    def test_platforms_forward_the_server_side_fallback_beta_they_take(self, provider: str) -> None:
+        """A `fallback` content block in the history needs server-side-fallback-2026-06-01, or the platform answers
+        400 "Input tag 'fallback' found using 'type' does not match any of the expected tags". Live probes on
+        2026-11-19 in us-east-1 found Bedrock Invoke and Bedrock Mantle answer 200 to a fallback-block history with
+        server-side-fallback-2026-06-01 and reject server-side-fallback-2026-07-01 with "Unexpected value(s)", and
+        Databricks answered the same way on databricks-claude-haiku-4-5 on 2026-11-23."""
+        assert update_headers_with_filtered_beta(
+            {"anthropic-beta": "server-side-fallback-2026-06-01,server-side-fallback-2026-07-01"}, provider
+        ) == {"anthropic-beta": "server-side-fallback-2026-06-01"}

@@ -22,7 +22,7 @@ import yaml
 from anthropic import Anthropic, AsyncAnthropic
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from integration._support.client import Gateway, Scenario, eventually, object_value
+from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
 from integration._support.upstream import delete_scenario, register_scenario
 from integration._support.wire import Reply, Request, Wire
@@ -240,7 +240,7 @@ def wire_server(respond: Callable[[Request], Reply], port: int = 0, *, policy_ed
 
 
 def _directions_for_scope(base_default: tuple[Direction, ...], scope: str | None) -> tuple[Direction, ...]:
-    if scope is None or scope == "both":
+    if scope is None:
         return base_default
     selected_direction: Final = "request" if scope == "input" else "response"
     return tuple(direction for direction in base_default if direction == selected_direction)
@@ -629,6 +629,7 @@ def _configuration(
     scope: str | None,
     *,
     include_scope: bool = True,
+    continue_on_input_failure: bool | None = None,
     default_on: bool = True,
     mode: str | list[str] = "logging_only",
     cache: bool = False,
@@ -648,6 +649,11 @@ def _configuration(
         "api_key": "synthetic-guardrail-key",
         "extra_headers": ["x-litellm-call-id"],
         **({"logging_only_scope": scope} if include_scope else {}),
+        **(
+            {"logging_only_continue_on_input_failure": continue_on_input_failure}
+            if continue_on_input_failure is not None
+            else {}
+        ),
     }
     config["guardrails"] = [{"guardrail_name": identity, "litellm_params": params}]
     scope_name: Final = scope if scope is not None else "unset"
@@ -760,6 +766,7 @@ def _insert_database_guardrail(
     *,
     mode: str = "pre_call",
     default_on: bool = True,
+    continue_on_input_failure: bool | None = None,
 ) -> None:
     params: Final = {
         "guardrail": "generic_guardrail_api",
@@ -769,6 +776,11 @@ def _insert_database_guardrail(
         "api_key": "synthetic-guardrail-key",
         "extra_headers": ["x-litellm-call-id"],
         **({"logging_only_scope": scope} if scope is not None else {}),
+        **(
+            {"logging_only_continue_on_input_failure": continue_on_input_failure}
+            if continue_on_input_failure is not None
+            else {}
+        ),
     }
     write_rows(
         'INSERT INTO "LiteLLM_GuardrailsTable" '
@@ -780,6 +792,7 @@ def _insert_database_guardrail(
 
 @contextmanager
 def _database_guardrail(
+    gateway: Gateway,
     identity: str,
     policy_url: str,
     scope: str | None,
@@ -791,11 +804,15 @@ def _database_guardrail(
     try:
         yield
     finally:
-        _delete_database_guardrail(identity)
+        _delete_database_guardrail(gateway, identity)
 
 
-def _delete_database_guardrail(identity: str) -> None:
-    write_rows('DELETE FROM "LiteLLM_GuardrailsTable" WHERE guardrail_name=%s', (identity,))
+def _delete_database_guardrail(gateway: Gateway, identity: str) -> None:
+    rows: Final = read_rows('SELECT guardrail_id FROM "LiteLLM_GuardrailsTable" WHERE guardrail_name=%s', (identity,))
+    responses: Final = tuple(
+        gateway.request("DELETE", f"/guardrails/{string_value(row['guardrail_id'])}") for row in rows
+    )
+    assert all(response.status_code == 200 for response in responses), [response.text for response in responses]
 
 
 def _post_guardrail_body(
@@ -805,6 +822,7 @@ def _post_guardrail_body(
     api_base: str,
     scope: JsonValue,
     include_scope: bool = True,
+    continue_on_input_failure: bool | None = None,
 ) -> dict[str, JsonValue]:
     params: Final = {
         "guardrail": provider,
@@ -821,6 +839,11 @@ def _post_guardrail_body(
         ),
         **({"extra_headers": ["x-litellm-call-id"]} if provider == "generic_guardrail_api" else {}),
         **({"logging_only_scope": scope} if include_scope else {}),
+        **(
+            {"logging_only_continue_on_input_failure": continue_on_input_failure}
+            if continue_on_input_failure is not None
+            else {}
+        ),
     }
     return {
         "guardrail": {

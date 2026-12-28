@@ -11,9 +11,11 @@ Verifies that:
 """
 
 import json
+import logging
 import os
 import sys
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
@@ -21,6 +23,11 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+import respx
+
+import litellm
+from litellm.llms.anthropic.common_utils import process_anthropic_headers
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../..")))
 
@@ -30,6 +37,55 @@ from litellm.proxy._types import SpecialHeaders  # noqa: E402  # sys.path must b
 FAKE_OAUTH_TOKEN = "sk-ant-oat01-fake-token-for-testing-123456789abcdef"
 FAKE_REGULAR_KEY = "sk-ant-api03-regular-key-for-testing-123456789"
 FAKE_AUTH_TOKEN = "sk-ant-aut01-fake-auth-token-for-testing-123456789"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        pytest.param("https://api.anthropic.com/v1/messages", True, id="anthropic-host"),
+        pytest.param("http://127.0.0.1:8190/v1/messages", True, id="local-messages-route"),
+        pytest.param("https://gateway.example.com/anthropic/v1/messages/", True, id="alternate-host-messages-route"),
+        pytest.param("https://gateway.example.com/v1/messages/batches", False, id="generic-batches-route"),
+        pytest.param("https://gateway.example.com/v1/messages/count_tokens", False, id="generic-count-tokens-route"),
+        pytest.param("https://gateway.example.com/v1/other", False, id="generic-route"),
+    ],
+)
+def test_is_anthropic_messages_url(url: str, expected: bool) -> None:
+    from litellm.llms.anthropic.common_utils import is_anthropic_messages_url
+
+    assert is_anthropic_messages_url(url) is expected
+
+
+def test_anthropic_model_not_found_maps_to_not_found_but_authentication_error_does_not() -> None:
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.anthropic.com/v1/messages").mock(
+            return_value=httpx.Response(
+                404,
+                json={"type": "error", "error": {"type": "not_found_error", "message": "model not found"}},
+            )
+        )
+        with pytest.raises(litellm.NotFoundError):
+            litellm.completion(
+                model="anthropic/claude-opus-5",
+                messages=[{"role": "user", "content": "Hello"}],
+                api_key="test-api-key",
+                client=HTTPHandler(),
+            )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.anthropic.com/v1/messages").mock(
+            return_value=httpx.Response(
+                401,
+                json={"type": "error", "error": {"type": "authentication_error", "message": "invalid key"}},
+            )
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            litellm.completion(
+                model="anthropic/claude-opus-5",
+                messages=[{"role": "user", "content": "Hello"}],
+                api_key="test-api-key",
+                client=HTTPHandler(),
+            )
 
 
 @pytest.mark.parametrize(
@@ -1332,6 +1388,12 @@ class TestPassthroughAuthToken:
         assert url == "https://custom.example.com/v1/messages"
 
 
+_BOUND_THINKING_ERROR: Final = (
+    "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+)
+_NULL_SIGNATURE_ERROR: Final = "messages.1.content.0.thinking.signature.str: Input should be a valid string"
+
+
 class TestAnthropicThinkingSignatureSelfHeal:
     """Helpers for retrying after invalid thinking blocks in replayed history:
     invalid encrypted signatures, and blocks with empty thinking text."""
@@ -1422,11 +1484,11 @@ class TestAnthropicThinkingSignatureSelfHeal:
         assert is_empty_unsigned_thinking_block({"type": "redacted_thinking", "data": "opaque"}) is False
         assert is_empty_unsigned_thinking_block("not a dict") is False
 
-    def test_strip_empty_content_blocks_drops_empty_thinking_blocks(self):
+    def test_strip_empty_content_blocks_drops_empty_unsigned_thinking_blocks(self):
         """LIT-6357 ingestion half: an assistant tool-loop turn carrying an
-        empty (even signed) thinking block keeps its tool_use blocks and loses
-        the poison; whitespace-only counts as empty; a non-empty thinking block
-        and redacted_thinking are untouched."""
+        empty, unsigned thinking block keeps its tool_use blocks and loses the
+        poison; whitespace-only counts as empty; a non-empty thinking block and
+        redacted_thinking are untouched."""
         from litellm.llms.anthropic.common_utils import (
             strip_empty_content_blocks_from_anthropic_messages,
         )
@@ -1436,7 +1498,7 @@ class TestAnthropicThinkingSignatureSelfHeal:
             {"role": "user", "content": "weather?"},
             {
                 "role": "assistant",
-                "content": [{"type": "thinking", "thinking": "", "signature": "sig_abc"}, tu],
+                "content": [{"type": "thinking", "thinking": "", "signature": ""}, tu],
             },
             {
                 "role": "assistant",
@@ -1454,6 +1516,36 @@ class TestAnthropicThinkingSignatureSelfHeal:
         assert [b["type"] for b in out[2]["content"]] == ["thinking", "redacted_thinking"]
         assert out[2]["content"][0]["thinking"] == "real plan"
         assert len(msgs[1]["content"]) == 2
+
+    def test_strip_empty_content_blocks_keeps_signed_empty_thinking_blocks(self):
+        """A thinking block with empty text and a signature is the default
+        response shape of Claude Opus 4.8 / Fable 5 / Fable 5.1 (thinking.display
+        omitted): the signature IS the preserved reasoning, Anthropic accepts it
+        on input and binds it to its prefix. Dropping it silently discards the
+        model's reasoning on every replayed turn and leaves preserved-thinking
+        enforcement (thinking.block_binding) nothing to check. The message and
+        block order must survive untouched."""
+        from litellm.llms.anthropic.common_utils import (
+            strip_empty_content_blocks_from_anthropic_messages,
+        )
+
+        tu = {"type": "tool_use", "id": "toolu_01A", "name": "get_weather", "input": {"city": "Paris"}}
+        signed = {"type": "thinking", "thinking": "", "signature": "EqQBCkYIBxgCKkD"}
+        msgs = [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [signed, tu]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01A", "content": "sunny"}]},
+            {
+                "role": "assistant",
+                "content": [signed, {"type": "text", "text": ""}, {"type": "text", "text": "Sunny."}],
+            },
+        ]
+        out = strip_empty_content_blocks_from_anthropic_messages(msgs)
+        assert len(out) == 4
+        assert out[1] is msgs[1]
+        assert [b["type"] for b in out[3]["content"]] == ["thinking", "text"]
+        assert out[3]["content"][0] is signed
+        assert out[3]["content"][1]["text"] == "Sunny."
 
     def test_strip_thinking_blocks_from_anthropic_messages(self):
         from litellm.llms.anthropic.common_utils import (
@@ -1519,6 +1611,122 @@ class TestAnthropicThinkingSignatureSelfHeal:
         strip_thinking_blocks_from_anthropic_messages_request_dict(data)
         assert "thinking" not in data
         assert data["messages"] == []
+
+    @pytest.mark.parametrize("thinking", [{"type": "adaptive"}, {"type": "enabled", "budget_tokens": 1024}])
+    def test_strip_thinking_request_dict_keeps_thinking_for_a_clear_thinking_edit(
+        self, thinking: dict[str, object]
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            strip_thinking_blocks_from_anthropic_messages_request_dict,
+        )
+
+        context_management: Final = {
+            "edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]
+        }
+        data: Final[dict[str, object]] = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "unsigned"}]},
+            ],
+            "thinking": thinking,
+            "context_management": context_management,
+        }
+        strip_thinking_blocks_from_anthropic_messages_request_dict(data)
+        assert data == {
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": thinking,
+            "context_management": context_management,
+        }
+
+    def test_strip_thinking_request_dict_drops_thinking_without_a_clear_thinking_edit(self) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            strip_thinking_blocks_from_anthropic_messages_request_dict,
+        )
+
+        data: Final[dict[str, object]] = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "adaptive"},
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        }
+        strip_thinking_blocks_from_anthropic_messages_request_dict(data)
+        assert data == {
+            "messages": [{"role": "user", "content": "hi"}],
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        }
+
+    @pytest.mark.parametrize(
+        ("context_management", "expected"),
+        [
+            pytest.param(
+                {"edits": [{"type": "clear_thinking_20990101"}, {"type": "clear_tool_uses_20250919"}]},
+                {"edits": [{"type": "clear_tool_uses_20250919"}]},
+                id="any-clear-thinking-version-dropped-others-kept",
+            ),
+            pytest.param({"edits": [{"type": "clear_thinking_20251015"}]}, None, id="emptied-removed"),
+            pytest.param(
+                {"edits": [{"type": "clear_thinking_20251015"}], "extra": 1},
+                {"edits": [], "extra": 1},
+                id="other-keys-kept",
+            ),
+            pytest.param({"edits": []}, {"edits": []}, id="empty-edits-untouched"),
+            pytest.param("clear_thinking_20251015", "clear_thinking_20251015", id="non-dict-untouched"),
+            pytest.param({"edits": "clear_thinking"}, {"edits": "clear_thinking"}, id="non-list-edits-untouched"),
+            pytest.param(
+                {"edits": ["clear_thinking_20251015", {"type": "clear_thinking_20251015"}]},
+                {"edits": ["clear_thinking_20251015"]},
+                id="non-dict-edit-kept",
+            ),
+        ],
+    )
+    def test_drop_clear_thinking_edits(self, context_management: object, expected: object) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            drop_clear_thinking_edits,
+        )
+
+        params: Final[dict[str, object]] = {"context_management": context_management}
+        dropped: Final = drop_clear_thinking_edits(params)
+        assert params == ({} if expected is None else {"context_management": expected})
+        assert dropped is (expected != context_management)
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("model", "edits", "warned"),
+        [
+            pytest.param("claude-sonnet-4-5", [{"type": "clear_thinking_20251015"}], True, id="dropped-warns"),
+            pytest.param("claude-sonnet-5-5", [{"type": "clear_thinking_20251015"}], False, id="kept-quiet"),
+            pytest.param("claude-sonnet-4-5", [{"type": "clear_tool_uses_20250919"}], False, id="nothing-dropped"),
+        ],
+    )
+    def test_drop_clear_thinking_edits_for_model_warns_only_when_an_edit_goes(
+        self, model: str, edits: list[dict[str, str]], warned: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        params: Final[dict[str, object]] = {"context_management": {"edits": edits}}
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            drop_clear_thinking_edits_for_model(params, model, "anthropic")
+        warnings: Final = [r.getMessage() for r in caplog.records if "clear_thinking" in r.getMessage()]
+
+        assert len(warnings) == int(warned)
+        assert all(model in w and "model_info.thinking_on_by_default" in w for w in warnings)
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    def test_drop_clear_thinking_edits_for_model_skips_the_flag_hint_when_the_client_turned_thinking_off(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        params: Final[dict[str, object]] = {
+            "thinking": {"type": "disabled"},
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}]},
+        }
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            drop_clear_thinking_edits_for_model(params, "claude-sonnet-4-5", "anthropic")
+        warnings: Final = [r.getMessage() for r in caplog.records if "clear_thinking" in r.getMessage()]
+
+        assert params == {"thinking": {"type": "disabled"}}
+        assert len(warnings) == 1
+        assert "model_info.thinking_on_by_default" not in warnings[0]
 
     def test_strip_empty_content_blocks_from_anthropic_messages(self):
         """Covers #22930.  The core regression scenario: an assistant message
@@ -1614,6 +1822,37 @@ class TestAnthropicThinkingSignatureSelfHeal:
         assert len(msgs[1]["content"]) == 2
         assert len(msgs[2]["content"]) == 4
 
+    def test_strip_encrypted_reasoning_unwraps_converse_wrapped_redacted_data(self):
+        """/v1/messages turns served by Bedrock Converse used to hand out the data base64-wrapped, which the
+        Anthropic API and Bedrock Invoke reject with "Invalid `data` in `redacted_thinking` block"."""
+        import base64
+
+        from litellm.llms.anthropic.common_utils import (
+            strip_encrypted_reasoning_blocks_from_anthropic_messages,
+        )
+
+        native = "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"
+        untouched = {"role": "assistant", "content": [{"type": "redacted_thinking", "data": native}]}
+        msgs = [
+            {"role": "user", "content": "Solve it."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "redacted_thinking", "data": base64.b64encode(native.encode()).decode()},
+                    {"type": "text", "text": "The answer."},
+                ],
+            },
+            untouched,
+        ]
+
+        out = strip_encrypted_reasoning_blocks_from_anthropic_messages(msgs)
+
+        assert out[1] == {
+            "role": "assistant",
+            "content": [{"type": "redacted_thinking", "data": native}, {"type": "text", "text": "The answer."}],
+        }
+        assert out[2] is untouched
+
     def test_strip_encrypted_reasoning_leaves_malformed_messages_for_the_provider_to_reject(self):
         """A bare string in messages must reach Anthropic as a 400, not die in the stripper as a 500."""
         from litellm.llms.anthropic.common_utils import (
@@ -1623,22 +1862,32 @@ class TestAnthropicThinkingSignatureSelfHeal:
         msgs = ["hi", {"role": "user", "content": "hello"}]
         assert strip_encrypted_reasoning_blocks_from_anthropic_messages(msgs) == msgs
 
-    def test_strip_empty_text_blocks_treats_null_text_as_empty(self):
+    @pytest.mark.parametrize("text", (None, 123, {"nested": "x"}), ids=("null", "number", "object"))
+    def test_strip_empty_text_blocks_keeps_a_non_string_user_text_for_the_route_to_reject_or_drop(self, text):
         from litellm.llms.anthropic.common_utils import (
             strip_empty_content_blocks_from_anthropic_messages,
         )
 
         msgs = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": None},
-                    {"type": "tool_result", "tool_use_id": "x", "content": "y"},
-                ],
-            }
+            {"role": "user", "content": [{"type": "text", "text": text}]},
+            {"role": "user", "content": [{"type": "text", "text": ""}, {"type": "text", "text": text}]},
         ]
         out = strip_empty_content_blocks_from_anthropic_messages(msgs)
-        assert [b["type"] for b in out[0]["content"]] == ["tool_result"]
+        assert out == [msgs[0], {"role": "user", "content": [{"type": "text", "text": text}]}]
+
+    @pytest.mark.parametrize("text", (None, 123), ids=("null", "number"))
+    def test_strip_empty_text_blocks_still_strips_a_non_string_assistant_text(self, text):
+        from litellm.llms.anthropic.common_utils import (
+            strip_empty_content_blocks_from_anthropic_messages,
+        )
+
+        tu = {"type": "tool_use", "id": "x", "name": "Bash", "input": {}}
+        msgs = [
+            {"role": "assistant", "content": [{"type": "text", "text": text}, tu]},
+            {"role": "assistant", "content": [{"type": "text", "text": text}]},
+        ]
+        out = strip_empty_content_blocks_from_anthropic_messages(msgs)
+        assert out == [{"role": "assistant", "content": [tu]}]
 
     def test_strip_empty_text_blocks_treats_missing_text_key_as_empty(self):
         from litellm.llms.anthropic.common_utils import (
@@ -1665,23 +1914,6 @@ class TestAnthropicThinkingSignatureSelfHeal:
         msgs = [{"role": "assistant", "content": [{"type": "text", "text": "hi"}]}]
         out = strip_empty_content_blocks_from_anthropic_messages(msgs)
         assert out[0] is msgs[0]  # untouched messages keep identity
-
-    def test_strip_empty_text_blocks_treats_non_string_text_value_as_empty(self):
-        from litellm.llms.anthropic.common_utils import (
-            strip_empty_content_blocks_from_anthropic_messages,
-        )
-
-        msgs = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": 123},
-                    {"type": "tool_result", "tool_use_id": "x", "content": "y"},
-                ],
-            }
-        ]
-        out = strip_empty_content_blocks_from_anthropic_messages(msgs)
-        assert [b["type"] for b in out[0]["content"]] == ["tool_result"]
 
     def test_flatten_unencrypted_web_search_results_keeps_snippet_evidence(self):
         from litellm.llms.anthropic.common_utils import (
@@ -1927,7 +2159,7 @@ class TestAnthropicThinkingSignatureSelfHeal:
         )
 
         config = AnthropicMessagesConfig()
-        assert config.max_retry_on_anthropic_messages_http_error == 2
+        assert config.max_retry_on_anthropic_messages_http_error == 3
 
         req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
         err_text = (
@@ -1937,7 +2169,13 @@ class TestAnthropicThinkingSignatureSelfHeal:
         )
         resp = httpx.Response(400, request=req, text=err_text)
         err = httpx.HTTPStatusError("bad", request=req, response=resp)
-        assert config.should_retry_anthropic_messages_on_http_error(err, {}) is True
+        signed_turn = {"role": "assistant", "content": [{"type": "thinking", "thinking": "x", "signature": "y"}]}
+        assert config.should_retry_anthropic_messages_on_http_error(err, {}, {"messages": [signed_turn]}) is True
+        assert config.should_retry_anthropic_messages_on_http_error(err, {}, {"messages": []}) is False
+
+        id_text = "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"
+        id_err = httpx.HTTPStatusError("bad", request=req, response=httpx.Response(400, request=req, text=id_text))
+        assert config.should_retry_anthropic_messages_on_http_error(id_err, {}, {"model": "claude-sonnet-4-6"}) is False
 
         resp_bad = httpx.Response(400, request=req, text="rate limit exceeded")
         err_bad = httpx.HTTPStatusError("bad", request=req, response=resp_bad)
@@ -1966,6 +2204,94 @@ class TestAnthropicThinkingSignatureSelfHeal:
         config.transform_anthropic_messages_request_on_http_error(err, data)
         assert "thinking" not in data
         assert data["messages"] == []
+
+    @pytest.mark.parametrize(
+        ("thinking", "error_message", "expected"),
+        (
+            (
+                {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+                _BOUND_THINKING_ERROR,
+                False,
+            ),
+            (
+                {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+                _NULL_SIGNATURE_ERROR,
+                True,
+            ),
+            (
+                {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+                _BOUND_THINKING_ERROR,
+                True,
+            ),
+            ({"type": "adaptive"}, _BOUND_THINKING_ERROR, True),
+        ),
+        ids=("error", "error_on_unrelated_bad_block", "drop_block", "unbound"),
+    )
+    def test_anthropic_messages_retry_honors_thinking_block_binding(
+        self, thinking: Mapping[str, object], error_message: str, expected: bool
+    ) -> None:
+        from litellm.llms.anthropic.pass_through.messages.transformation import (
+            AnthropicMessagesConfig,
+        )
+
+        req: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        resp: Final = httpx.Response(
+            400,
+            request=req,
+            text=json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": error_message}}),
+        )
+        err: Final = httpx.HTTPStatusError("bad", request=req, response=resp)
+
+        should_retry = AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
+            err, {}, request_body={"model": "claude-opus-5-5", "thinking": thinking}
+        )
+
+        assert should_retry is expected
+
+    @pytest.mark.parametrize(
+        ("edit", "replays_thinking", "expected"),
+        (
+            ({"type": "clear_thinking_20251015", "keep": "all"}, True, True),
+            ({"type": "clear_thinking_20251015", "keep": "all"}, False, False),
+            ({"type": "clear_tool_uses_20250919"}, False, True),
+        ),
+        ids=("clear_thinking_edit_with_blocks_to_strip", "clear_thinking_edit_with_nothing_to_strip", "other_edit"),
+    )
+    def test_anthropic_messages_retry_fires_only_when_it_changes_the_request(
+        self, edit: Mapping[str, object], replays_thinking: bool, expected: bool
+    ) -> None:
+        from litellm.llms.anthropic.pass_through.messages.transformation import (
+            AnthropicMessagesConfig,
+        )
+
+        req: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        resp: Final = httpx.Response(
+            400,
+            request=req,
+            text=json.dumps(
+                {"type": "error", "error": {"type": "invalid_request_error", "message": _NULL_SIGNATURE_ERROR}}
+            ),
+        )
+        err: Final = httpx.HTTPStatusError("bad", request=req, response=resp)
+        thinking_blocks: Final = (
+            [{"type": "thinking", "thinking": "2+2 is 4.", "signature": "sig"}] if replays_thinking else []
+        )
+        body: Final = {
+            "model": "claude-sonnet-4-6",
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "context_management": {"edits": [edit]},
+            "messages": [
+                {"role": "user", "content": "What is 2+2?"},
+                {"role": "assistant", "content": [*thinking_blocks, {"type": "text", "text": "4"}]},
+                {"role": "user", "content": "And 3+3?"},
+            ],
+        }
+
+        should_retry: Final = AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
+            err, {}, request_body=body
+        )
+
+        assert should_retry is expected
 
 
 class TestClaudeOpus48AdaptiveThinking:
@@ -2536,7 +2862,9 @@ class TestWifZeroBehaviorChange:
         assert "ANTHROPIC_SERVICE_ACCOUNT_ID" in exc_info.value.message
         assert "ANTHROPIC_IDENTITY_TOKEN_FILE" in exc_info.value.message
 
-    def test_a_token_file_credential_missing_an_id_names_the_id_not_the_key(self, clean_anthropic_env: None, tmp_path: Path):
+    def test_a_token_file_credential_missing_an_id_names_the_id_not_the_key(
+        self, clean_anthropic_env: None, tmp_path: Path
+    ):
         import litellm
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
@@ -3744,7 +4072,10 @@ class TestWifServerOwnedParamsAreUnconditional:
         router.py merges request kwargs OVER deployment params, so it also beat the configured one."""
         from litellm.proxy.auth.auth_utils import is_request_body_safe
 
-        with pytest.raises(Exception, match="server-owned workload identity federation parameter"):
+        with pytest.raises(
+            Exception,
+            match="server-owned workload identity federation or OAuth token exchange parameter",
+        ):
             is_request_body_safe(
                 request_body={"model": "claude-sonnet-5", "anthropic_federation_workspace_id": "wrkspc_abc"},
                 general_settings={},
@@ -4087,9 +4418,120 @@ def test_shared_legacy_thinking_translation_preserves_supported_display(
         model="claude-opus-5",
         optional_params=optional_params,
         custom_llm_provider="azure_ai",
+        drop_params=False,
     )
 
     assert optional_params["thinking"] == expected_thinking
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(("drop_params", "expected_unknown_keys"), ((True, {}), (False, {"not_a_thinking_key": True})))
+def test_shared_legacy_thinking_translation_carries_block_binding(
+    drop_params: bool, expected_unknown_keys: dict[str, object]
+) -> None:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    optional_params: Final = {
+        "thinking": {
+            "type": "enabled",
+            "budget_tokens": 2048,
+            "block_binding": {"prefix_mismatch_behavior": "error"},
+            "not_a_thinking_key": True,
+        },
+    }
+
+    AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model(
+        model="claude-opus-5",
+        optional_params=optional_params,
+        custom_llm_provider="azure_ai",
+        drop_params=drop_params,
+    )
+
+    assert optional_params["thinking"] == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "error"},
+        **expected_unknown_keys,
+    }
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model", "requested_thinking", "rejected_keys", "expected_thinking"),
+    (
+        (
+            "anthropic",
+            "claude-opus-5-5",
+            {"type": "enabled", "budget_tokens": 2048},
+            {"not_a_thinking_key": True},
+            {"type": "adaptive"},
+        ),
+        (
+            "bedrock",
+            "converse/us.anthropic.claude-opus-5-5",
+            {"type": "enabled", "budget_tokens": 2048},
+            {"not_a_thinking_key": True},
+            {"type": "adaptive"},
+        ),
+        (
+            "bedrock",
+            "invoke/us.anthropic.claude-opus-5-5",
+            {"type": "enabled", "budget_tokens": 2048},
+            {"not_a_thinking_key": True},
+            {"type": "adaptive"},
+        ),
+        (
+            "bedrock",
+            "invoke/us.anthropic.claude-opus-5-5",
+            {"type": "adaptive", "display": "updates"},
+            {"not_a_thinking_key": True, "budget_tokens": 2048},
+            {"type": "adaptive", "display": "updates"},
+        ),
+        (
+            "vertex_ai",
+            "claude-opus-5-5",
+            {"type": "enabled", "budget_tokens": 2048},
+            {"not_a_thinking_key": True},
+            {"type": "adaptive"},
+        ),
+        (
+            "databricks",
+            "databricks-claude-opus-5-5",
+            {"type": "enabled", "budget_tokens": 2048},
+            {"not_a_thinking_key": True},
+            {"type": "adaptive"},
+        ),
+    ),
+    ids=(
+        "anthropic",
+        "bedrock_converse",
+        "bedrock_invoke",
+        "bedrock_invoke_display_updates",
+        "vertex_ai",
+        "databricks",
+    ),
+)
+@pytest.mark.parametrize("drop_params_source", ("request", "global", None))
+def test_chat_thinking_drops_unknown_keys_only_under_drop_params(
+    custom_llm_provider: str,
+    model: str,
+    requested_thinking: dict[str, object],
+    rejected_keys: dict[str, object],
+    expected_thinking: dict[str, object],
+    drop_params_source: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    block_binding: Final = {"prefix_mismatch_behavior": "error"}
+    monkeypatch.setattr(litellm, "drop_params", drop_params_source == "global")
+
+    optional_params: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        thinking={**requested_thinking, "block_binding": block_binding, **rejected_keys},
+        drop_params=drop_params_source == "request",
+    )
+
+    kept_rejected_keys: Final = {} if drop_params_source else rejected_keys
+    assert optional_params["thinking"] == {**expected_thinking, "block_binding": block_binding, **kept_rejected_keys}
 
 
 @pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
@@ -4211,3 +4653,118 @@ def test_anthropic_error_frame_exception_classes_an_overloaded_frame_as_internal
     error: Final = anthropic_error_frame_exception("overloaded_error", "Overloaded", 503, "claude-sonnet-4-5")
 
     assert type(error) is litellm.InternalServerError
+
+
+def test_dropping_a_stale_tool_search_keeps_every_other_turn_as_it_was_sent() -> None:
+    from litellm.llms.anthropic.common_utils import without_stale_tool_search_results
+
+    search_use: Final = {
+        "type": "server_tool_use",
+        "id": "srvtoolu_01Search",
+        "name": "tool_search_tool_regex",
+        "input": {"pattern": "weather"},
+    }
+    search_result: Final = {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_01Search",
+        "content": {
+            "type": "tool_search_tool_search_result",
+            "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}],
+        },
+    }
+    weather_call: Final = {
+        "type": "tool_use",
+        "id": "toolu_01Weather",
+        "name": "get_weather",
+        "input": {"city": "Paris"},
+    }
+    messages: Final = [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": [search_use, search_result, weather_call]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Weather", "content": "18C"}]},
+        {"role": "assistant", "content": "It is 18C in Paris."},
+        {"role": "user", "content": "Thanks"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Anything else?"}]},
+        {"role": "user", "content": "And in Osaka?"},
+    ]
+
+    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_local_time"}])
+
+    assert kept == (messages[0], {"role": "assistant", "content": [weather_call]}, *messages[2:])
+
+
+def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_still_sends() -> None:
+    from litellm.llms.anthropic.common_utils import without_stale_tool_search_results
+
+    def reference(name: str) -> dict[str, str]:
+        return {"type": "tool_reference", "tool_name": name}
+
+    search_use: Final = {
+        "type": "server_tool_use",
+        "id": "srvtoolu_01Search",
+        "name": "tool_search_tool_regex",
+        "input": {"pattern": "weather|time"},
+    }
+
+    def search_result(*names: str) -> dict[str, object]:
+        return {
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_01Search",
+            "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [reference(name) for name in names],
+            },
+        }
+
+    weather_call: Final = {"type": "tool_use", "id": "toolu_01Weather", "name": "get_weather", "input": {"city": "Paris"}}
+    messages: Final = [
+        {"role": "user", "content": "What is the weather and the time in Paris?"},
+        {"role": "assistant", "content": [search_use, search_result("get_weather", "get_local_time"), weather_call]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Weather", "content": "18C"}]},
+    ]
+
+    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_weather"}, {"name": "get_news"}])
+
+    assert kept == (
+        messages[0],
+        {"role": "assistant", "content": [search_use, search_result("get_weather"), weather_call]},
+        messages[2],
+    )
+
+
+def test_process_anthropic_headers_keeps_the_rate_limit_headers_a_provider_sends_under_openai_names():
+    foundry_headers: Final = httpx.Headers(
+        {
+            "x-ratelimit-remaining-requests": "49",
+            "x-ratelimit-remaining-tokens": "49900",
+            "x-ratelimit-limit-requests": "50",
+            "x-ratelimit-limit-tokens": "50000",
+            "apim-request-id": "req-1",
+        }
+    )
+
+    processed: Final = process_anthropic_headers(foundry_headers)
+
+    assert processed == {
+        "x-ratelimit-remaining-requests": "49",
+        "x-ratelimit-remaining-tokens": "49900",
+        "x-ratelimit-limit-requests": "50",
+        "x-ratelimit-limit-tokens": "50000",
+        "llm_provider-x-ratelimit-remaining-requests": "49",
+        "llm_provider-x-ratelimit-remaining-tokens": "49900",
+        "llm_provider-x-ratelimit-limit-requests": "50",
+        "llm_provider-x-ratelimit-limit-tokens": "50000",
+        "llm_provider-apim-request-id": "req-1",
+    }
+
+
+def test_process_anthropic_headers_prefers_the_anthropic_rate_limit_when_both_names_are_sent():
+    processed: Final = process_anthropic_headers(
+        {
+            "x-ratelimit-remaining-tokens": "49900",
+            "anthropic-ratelimit-tokens-remaining": "11999000",
+        }
+    )
+
+    assert processed["x-ratelimit-remaining-tokens"] == "11999000"
+    assert processed["llm_provider-x-ratelimit-remaining-tokens"] == "49900"
