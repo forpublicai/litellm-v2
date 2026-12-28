@@ -11,12 +11,11 @@ from publicai.apply_customizations import (
     apply_all,
     apply_mistral_fix,
     apply_multiple_request_ids,
-    apply_non_int_status_code_fix,
     apply_slack_alerting_fix,
 )
 
 
-def _seed_minimal_upstream_tree(root: Path, *, streaming_shape: str, rust_router: bool = False) -> None:
+def _seed_minimal_upstream_tree(root: Path, *, streaming_shape: str) -> None:
     spend_path: Final = root / "litellm/proxy/spend_tracking/spend_management_endpoints.py"
     spend_path.parent.mkdir(parents=True, exist_ok=True)
     spend_path.write_text(
@@ -114,88 +113,6 @@ class ProxyLogging:
         encoding="utf-8",
     )
 
-    convert_path: Final = root / "litellm/litellm_core_utils/llm_response_utils/convert_dict_to_response.py"
-    convert_path.parent.mkdir(parents=True, exist_ok=True)
-    convert_path.write_text(
-        """from typing import Final
-
-
-def convert_to_model_response_object(response_object=None):
-    if response_object is not None and "error" in response_object:
-        error_obj = response_object["error"]
-        has_meaningful_error = True
-        if has_meaningful_error:
-            error_args: Final = {"status_code": 422, "message": "Error in response object"}
-            if isinstance(error_obj, dict):
-                if "code" in error_obj:
-                    error_args["status_code"] = error_obj["code"]
-            return error_args
-    return None
-""",
-        encoding="utf-8",
-    )
-
-    core_utils_path: Final = root / "litellm/utils.py"
-    core_utils_path.parent.mkdir(parents=True, exist_ok=True)
-    core_utils_path.write_text(
-        '''from typing import Final
-
-
-def should_retry(status_code: int) -> bool:
-    """
-    Retries on 408, 409, 429 and 500 errors.
-
-    Any client error in the 400-499 range that isn't explicitly handled (such as 400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found, etc.) would not trigger a retry.
-
-    Reimplementation of openai's should retry logic, since that one can't be imported.
-    https://github.com/openai/openai-python/blob/af67cfab4210d8e497c05390ce14f39105c77519/src/openai/_base_client.py#L639
-    """
-    # If the server explicitly says whether or not to retry, obey.
-    # Retry on request timeouts.
-    if status_code == 408:
-        return True
-
-    # Retry on lock timeouts.
-    if status_code == 409:
-        return True
-
-    # Retry on rate limits.
-    if status_code == 429:
-        return True
-
-    # Retry internal errors.
-    if status_code >= 500:
-        return True
-
-    return False
-''',
-        encoding="utf-8",
-    )
-
-    router_path: Final = root / "litellm/router.py"
-    router_path.parent.mkdir(parents=True, exist_ok=True)
-    if rust_router:
-        router_path.write_text("class Router:\n    pass\n", encoding="utf-8")
-        rust_retries_path: Final = root / "litellm/router_rust/surface/retries.py"
-        rust_retries_path.parent.mkdir(parents=True, exist_ok=True)
-        rust_retries_path.write_text("class RustRetries:\n    pass\n", encoding="utf-8")
-    else:
-        router_path.write_text(
-            """from typing import Final
-
-
-class Router:
-    def should_retry_this_error(self, error):
-        status_code: Final = getattr(error, "status_code", None)
-        if status_code is not None and not litellm.should_retry(status_code):
-            # 401/403 are special cases - allow retry if multiple deployments exist (handled below)
-            if status_code not in (401, 403):
-                raise error
-        return True
-""",
-            encoding="utf-8",
-        )
-
 
 class TestApplyCustomizations(unittest.TestCase):
     def test_apply_all_supports_inline_shape_and_is_idempotent(self) -> None:
@@ -216,7 +133,6 @@ class TestApplyCustomizations(unittest.TestCase):
             self.assertTrue((root / "tests/unit/publicai/test_multiple_request_ids.py").is_file())
             self.assertTrue((root / "tests/unit/publicai/test_mistral_list_content_streaming.py").is_file())
             self.assertTrue((root / "tests/unit/publicai/test_slack_exception_alerting.py").is_file())
-            self.assertTrue((root / "tests/unit/publicai/test_non_int_status_code_retry.py").is_file())
 
     def test_apply_all_supports_helper_shape_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -393,81 +309,6 @@ class TestApplyCustomizations(unittest.TestCase):
                 "Paris rocks",
             )
             self.assertEqual(extract_text(None), "")
-
-    def test_apply_non_int_status_code_fix_supports_rust_router_and_is_idempotent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root: Final = Path(tmpdir)
-            _seed_minimal_upstream_tree(root, streaming_shape="helper", rust_router=True)
-            apply_all(root)
-            convert_text: Final = (
-                root / "litellm/litellm_core_utils/llm_response_utils/convert_dict_to_response.py"
-            ).read_text(encoding="utf-8")
-            utils_text: Final = (root / "litellm/utils.py").read_text(encoding="utf-8")
-            apply_all(root)
-            self.assertEqual(
-                convert_text,
-                (root / "litellm/litellm_core_utils/llm_response_utils/convert_dict_to_response.py").read_text(
-                    encoding="utf-8"
-                ),
-            )
-            self.assertEqual(utils_text, (root / "litellm/utils.py").read_text(encoding="utf-8"))
-            self.assertIn("def _normalize_error_status_code(", convert_text)
-            self.assertIn("def _coerce_retry_status_code(", utils_text)
-
-    def test_apply_non_int_status_code_fix_fails_loudly_on_anchor_drift(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root: Final = Path(tmpdir)
-            _seed_minimal_upstream_tree(root, streaming_shape="inline")
-            (root / "litellm/litellm_core_utils/llm_response_utils/convert_dict_to_response.py").write_text(
-                "def convert_to_model_response_object():\n    pass\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(CustomizationError):
-                apply_non_int_status_code_fix(root)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root2: Final = Path(tmpdir)
-            _seed_minimal_upstream_tree(root2, streaming_shape="inline")
-            (root2 / "litellm/utils.py").write_text("def should_retry(code):\n    return False\n", encoding="utf-8")
-            with self.assertRaises(CustomizationError):
-                apply_non_int_status_code_fix(root2)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root3: Final = Path(tmpdir)
-            _seed_minimal_upstream_tree(root3, streaming_shape="inline")
-            (root3 / "litellm/router.py").write_text("class Router:\n    pass\n", encoding="utf-8")
-            with self.assertRaises(CustomizationError):
-                apply_non_int_status_code_fix(root3)
-
-    def test_generated_status_code_helpers_normalize_and_decide_retries(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root: Final = Path(tmpdir)
-            _seed_minimal_upstream_tree(root, streaming_shape="inline")
-            apply_all(root)
-
-            convert_path: Final = root / "litellm/litellm_core_utils/llm_response_utils/convert_dict_to_response.py"
-            convert_ns: Final[dict[str, object]] = {}
-            exec(compile(convert_path.read_text(encoding="utf-8"), str(convert_path), "exec"), convert_ns)
-            normalize_code: Final = convert_ns["_normalize_error_status_code"]
-            assert callable(normalize_code)
-            self.assertEqual(normalize_code("capacity_exhausted"), 500)
-            self.assertEqual(normalize_code("503"), 503)
-            self.assertEqual(normalize_code("400"), 400)
-            self.assertEqual(normalize_code(True), 500)
-            self.assertEqual(normalize_code(10001), 500)
-
-            utils_path: Final = root / "litellm/utils.py"
-            utils_ns: Final[dict[str, object]] = {}
-            exec(compile(utils_path.read_text(encoding="utf-8"), str(utils_path), "exec"), utils_ns)
-            should_retry: Final = utils_ns["should_retry"]
-            assert callable(should_retry)
-            self.assertTrue(should_retry("capacity_exhausted"))
-            self.assertTrue(should_retry("503"))
-            self.assertTrue(should_retry(500))
-            self.assertTrue(should_retry(429))
-            self.assertFalse(should_retry("400"))
-            self.assertFalse(should_retry(404))
-            self.assertTrue(should_retry(True))
 
 
 if __name__ == "__main__":

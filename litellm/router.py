@@ -8233,15 +8233,10 @@ class Router:
         if isinstance(error, litellm.ContentPolicyViolationError) and content_policy_fallbacks is not None:
             raise error
 
-        status_code: Final[object] = getattr(error, "status_code", None)
+        status_code: Final = getattr(error, "status_code", None)
         if status_code is not None and not litellm.should_retry(status_code):
             # 401/403 are special cases - allow retry if multiple deployments exist (handled below)
-            normalized_status: Final = (
-                int(status_code.strip())
-                if isinstance(status_code, str) and status_code.strip().isascii() and status_code.strip().isdigit()
-                else status_code
-            )
-            if normalized_status not in (401, 403):
+            if status_code not in (401, 403):
                 raise error
 
         if isinstance(error, litellm.NotFoundError):

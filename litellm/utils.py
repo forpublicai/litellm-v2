@@ -7202,21 +7202,7 @@ def check_valid_key(model: str, api_key: str):
         return False
 
 
-def _coerce_retry_status_code(status_code: object) -> int:
-    if isinstance(status_code, bool):
-        return 500
-    if isinstance(status_code, int):
-        return status_code
-    if isinstance(status_code, str):
-        stripped: Final = status_code.strip()
-        if stripped.isascii() and stripped.isdigit():
-            parsed: Final = int(stripped)
-            if 100 <= parsed <= 599:
-                return parsed
-    return 500
-
-
-def should_retry(status_code: object) -> bool:
+def should_retry(status_code: int) -> bool:
     """
     Retries on 408, 409, 429 and 500 errors.
 
@@ -7225,23 +7211,24 @@ def should_retry(status_code: object) -> bool:
     Reimplementation of openai's should retry logic, since that one can't be imported.
     https://github.com/openai/openai-python/blob/af67cfab4210d8e497c05390ce14f39105c77519/src/openai/_base_client.py#L639
     """
-    normalized_status: Final = _coerce_retry_status_code(status_code)
-
     # If the server explicitly says whether or not to retry, obey.
     # Retry on request timeouts.
-    if normalized_status == 408:
+    if status_code == 408:
         return True
 
     # Retry on lock timeouts.
-    if normalized_status == 409:
+    if status_code == 409:
         return True
 
     # Retry on rate limits.
-    if normalized_status == 429:
+    if status_code == 429:
         return True
 
     # Retry internal errors.
-    return normalized_status >= 500
+    if status_code >= 500:
+        return True
+
+    return False
 
 
 _should_retry = should_retry
