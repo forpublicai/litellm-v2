@@ -554,6 +554,20 @@ def should_convert_tool_call_to_json_mode(
 _should_convert_tool_call_to_json_mode = should_convert_tool_call_to_json_mode
 
 
+def _normalize_error_status_code(raw_code: object, *, default: int = 500) -> int:
+    if isinstance(raw_code, bool) or raw_code is None:
+        return default
+    if isinstance(raw_code, int):
+        return raw_code if 100 <= raw_code <= 599 else default
+    if isinstance(raw_code, str):
+        stripped: Final = raw_code.strip()
+        if stripped.isascii() and stripped.isdigit():
+            parsed: Final = int(stripped)
+            if 100 <= parsed <= 599:
+                return parsed
+    return default
+
+
 def convert_to_model_response_object(
     response_object: dict | None = None,
     model_response_object: ModelResponse
@@ -612,8 +626,12 @@ def convert_to_model_response_object(
         if has_meaningful_error:
             error_args: Final = {"status_code": 422, "message": "Error in response object"}
             if isinstance(error_obj, dict):
-                if "code" in error_obj:
-                    error_args["status_code"] = error_obj["code"]
+                if "code" in error_obj and error_obj["code"] is not None:
+                    error_args["status_code"] = (
+                        _normalize_error_status_code(error_obj["code"])
+                        if isinstance(error_obj["code"], (int, str))
+                        else 500
+                    )
                 if "message" in error_obj:
                     if isinstance(error_obj["message"], dict):
                         message_str = json.dumps(error_obj["message"])
